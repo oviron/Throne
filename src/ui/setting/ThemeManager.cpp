@@ -5,7 +5,11 @@
 #include <QPalette>
 #include <QColor>
 #include <QMap>
+#include <QProxyStyle>
 #include <QScopedValueRollback>
+#include <QStyleFactory>
+#include <QStyleOptionViewItem>
+#include <QTableView>
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
 #include <QStyleHints>
@@ -31,6 +35,34 @@ ThemeManager *themeManager() {
 }
 
 extern QString ReadFileText(const QString &path);
+
+namespace {
+    // Qt 6.12.1's windows11 style marks every cell of a selected table row and insets all table text to clear the mark;
+    // tables keep the 6.12.0 look, without either (#2184).
+    class Windows11TableStyle : public QProxyStyle {
+    public:
+        using QProxyStyle::QProxyStyle;
+
+        QRect subElementRect(SubElement element, const QStyleOption *option, const QWidget *widget) const override {
+            const bool cellPart = element == SE_ItemViewItemText || element == SE_ItemViewItemDecoration || element == SE_ItemViewItemCheckIndicator;
+            // The inset keys on the widget argument, while the cell layout itself reads the option's widget.
+            if (cellPart && qobject_cast<const QTableView *>(widget)) return QProxyStyle::subElementRect(element, option, nullptr);
+            return QProxyStyle::subElementRect(element, option, widget);
+        }
+
+        void drawPrimitive(PrimitiveElement element, const QStyleOption *option, QPainter *painter, const QWidget *widget) const override {
+            if (element == PE_PanelItemViewRow && option->state & State_Selected && qobject_cast<const QTableView *>(widget)) {
+                if (const auto *cell = qstyleoption_cast<const QStyleOptionViewItem *>(option)) {
+                    QStyleOptionViewItem unmarked(*cell);
+                    unmarked.state &= ~State_Selected;
+                    QProxyStyle::drawPrimitive(element, &unmarked, painter, widget);
+                    return;
+                }
+            }
+            QProxyStyle::drawPrimitive(element, option, painter, widget);
+        }
+    };
+}
 
 struct ThemeColors {
     QColor window, windowText;
@@ -196,6 +228,15 @@ static QColor separate(QColor c, const QColor &surface, double target) {
     return c;
 }
 
+QColor ContrastSeparated(const QColor &color, const QColor &surface, double ratio) {
+    return separate(color, surface, ratio);
+}
+
+QColor MutedTint(int hue, const QColor &surface) {
+    const QColor muted = QColor::fromHslF(static_cast<float>(qMax(0, hue) % 360) / 360.0f, 0.38f, surface.lightnessF() < 0.5f ? 0.68f : 0.42f);
+    return separate(muted, surface, 3.0);
+}
+
 static QColor paletteAccent(const QPalette &pal) {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 6, 0)
     return pal.color(QPalette::Active, QPalette::Accent);
@@ -244,6 +285,8 @@ static QString overlayStyleSheet(const ThemeTokens &t) {
         "*[colorRole=\"tag\"] { color: %2; }\n"
         "*[colorRole=\"danger\"] { color: %3; }\n"
         "*[colorRole=\"success\"] { color: %4; }\n"
+        // The tray menu's connected status line, which TrayMenu marks :read-only.
+        "QMenu::item:read-only { color: %5; }\n"
         // Colour only: any border rule makes QStyleSheetStyle replace the native frame.
         "QLineEdit[invalid=\"true\"], QLineEdit[invalid=\"true\"]:focus, QLineEdit[invalid=\"true\"]:hover,\n"
         "QPlainTextEdit[invalid=\"true\"], QTextEdit[invalid=\"true\"],\n"
@@ -253,7 +296,7 @@ static QString overlayStyleSheet(const ThemeTokens &t) {
         "QComboBox[invalid=\"true\"]:read-only, QComboBox[invalid=\"true\"]:read-only:focus, QComboBox[invalid=\"true\"]:read-only:hover,\n"
         // Qt polishes a non-editable combo's inactive palette without :read-only.
         "QComboBox[invalid=\"true\"]:!editable:!active { color: %3; }\n"
-    ).arg(hex(t.muted), hex(t.tag), hex(t.danger), hex(t.success));
+    ).arg(hex(t.muted), hex(t.tag), hex(t.danger), hex(t.success), hex(MutedTint(t.success.hslHue(), t.surface)));
 #ifdef Q_OS_MACOS
     // QMacStyle centres non-document tabs and elides them instead of scrolling.
     sheet += QStringLiteral(
@@ -393,10 +436,18 @@ void ThemeManager::ApplyTheme(const QString &theme, bool force) {
             qApp->setPalette(system_palette);
         }
         const QString styleName = lowerTheme == "system" ? system_style_name : theme;
-        qApp->setStyle(styleName);
         windows11Tabs = styleName.compare(QStringLiteral("windows11"), Qt::CaseInsensitive) == 0;
+        if (QStyle *style = QStyleFactory::create(styleName)) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 12, 1)
+            if (windows11Tabs) style = new Windows11TableStyle(style);
+#endif
+            qApp->setStyle(style);
+        }
         macosPane = styleName.compare(QStringLiteral("macos"), Qt::CaseInsensitive) == 0;
     }
+
+    // Inner radius of the pane's one-pixel border; square themes must also clear old masks.
+    m_paneCornerRadius = macosPane ? 5 : (windows11Tabs || lowerTheme == "qdarkstyle" ? 3 : 0);
 
     // After setStyle(), which reinstalls the style's palette. Setting the sheet last is also
     // what clears the render-rule cache; a bare setPalette() does not.

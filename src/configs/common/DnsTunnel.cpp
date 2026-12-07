@@ -10,6 +10,7 @@
 #include <cmath>
 
 #include "include/configs/ParseDiagnostics.h"
+#include "include/configs/common/Protocols.h"
 #include "include/configs/common/ResolverSource.h"
 #include "include/configs/common/utils.h"
 #include "include/database/DatabaseManager.h"
@@ -36,8 +37,9 @@ namespace Configs {
 
         int dnsTunnelOwnAllowanceMs(const Profile &profile) {
             if (profile.type == QLatin1String("masterdns")) return kDnsTunnelMasterDnsStartupMs;
-            if (profile.type == QLatin1String("dnstt") || dnsTunnelIsXdns(profile)) return kDnsTunnelStartupMs;
-            return 0;
+            if (profile.type == QLatin1String("dnstt")) return kDnsTunnelStartupMs;
+            // This is an outer RPC deadline. The core decides which mask the dial actually uses.
+            return XrayXdnsOutboundCount(profile) * kDnsTunnelStartupMs;
         }
 
         // Stacked tunnels start one after another, so their allowances add up.
@@ -184,7 +186,7 @@ namespace Configs {
     }
 
     bool IsDnsTunnelProfile(const Profile &profile) {
-        return profile.type == QLatin1String("dnstt") || profile.type == QLatin1String("masterdns") || dnsTunnelIsXdns(profile);
+        return Protocols::Is(profile.type, Protocols::DnsTunnel) || dnsTunnelIsXdns(profile);
     }
 
     int DnsTunnelStartupAllowanceMs(const std::shared_ptr<Profile> &profile) {

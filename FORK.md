@@ -8,7 +8,7 @@ change is the TLS fingerprint library of its Xray core: `core/go.mod` replaces
 
 What that means for the fingerprint of Xray-style profiles:
 
-| value | upstream 1.4.2 | this fork |
+| value | upstream 1.4.6 | this fork |
 |---|---|---|
 | `firefox` | Firefox 148 | Firefox 158 |
 | `chrome` | Chrome 133 | Chrome 155 |
@@ -23,8 +23,8 @@ oviron/utls branch built on MetaCubeX v1.9.0 broke Hysteria2 (QUIC fails with
 `missing initial_source_connection_id`), and the sing-box REALITY client removes
 X25519MLKEM768 from any fingerprint anyway.
 
-`core/go.mod` also requires `github.com/klauspost/compress` v1.20.4, where
-upstream 1.4.2 has v1.20.1: before v1.20.2 a crafted zstd stream panics the
+`core/go.mod` also requires `github.com/klauspost/compress` v1.20.4 (upstream
+1.4.6 has v1.20.3): before v1.20.2 a crafted zstd stream panics the
 decoder on its own goroutine and takes the core down
 ([GHSA-fpmh-frq8-7rj8](https://github.com/klauspost/compress/security/advisories/GHSA-fpmh-frq8-7rj8)),
 and both uTLS copies decompress zstd-compressed certificates.
@@ -38,7 +38,7 @@ disabled in this repository.
 ## Versions
 
 Branch `oviron` sits on an upstream release tag. A fork release is tagged
-`<upstream>-oviron.<n>` (for example `1.4.2-oviron.1`); pushing the tag builds
+`<upstream>-oviron.<n>` (for example `1.4.6-oviron.1`); pushing the tag builds
 `Throne-<tag>-macos-arm64.zip` and `Throne-<tag>-windows64.zip` and publishes the
 release. The updater compares only the upstream part of the version, so it offers a new
 upstream base but not the next `-oviron.<n>` of the same base.
@@ -59,7 +59,7 @@ macOS arm64 and Windows x64 build steps over to `oviron-release.yml`:
 `git diff OLD NEW -- .github/workflows/build.yml script/` shows them.
 
 ```sh
-export GOTOOLCHAIN=go1.27.3   # GO_VERSION of the release workflow
+export GOTOOLCHAIN=go1.27.4   # GO_VERSION of the release workflow
 git fetch upstream --tags
 git rebase --onto NEW OLD oviron
 git checkout NEW -- core/go.mod core/go.sum

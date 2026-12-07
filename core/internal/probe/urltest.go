@@ -2,125 +2,136 @@ package probe
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
-	E "github.com/sagernet/sing/common/exceptions"
 )
 
 var URLReporter resultBuffer[URLTestResult]
 
 const (
-	URLTestTimeout    = 3 * time.Second
-	urlTestDrainLimit = 64 * 1024
+	URLTestTimeout       = 5 * time.Second
+	urlTestDrainLimit    = 64 * 1024
+	cloudflareTraceURL   = "https://www.cloudflare.com/cdn-cgi/trace"
+	cloudflareTraceLimit = 4 * 1024
 )
 
 type URLTestResult struct {
 	Duration time.Duration
 	Tag      string
 	Error    error
+	Started  time.Time
+	Finished time.Time
+	// The Cloudflare data center that served the request, e.g. "FRA"; "" when unknown.
+	Colo string
 }
 
 func BatchURLTest(ctx context.Context, i Box, outboundTags []string, url string, maxConcurrency int, twice bool, timeout time.Duration) []*URLTestResult {
-	results := BatchURLTestTo(ctx, i, outboundTags, url, maxConcurrency, twice, timeout, URLReporter.AddResult)
+	results := BatchURLTestTo(ctx, i, outboundTags, url, maxConcurrency, twice, timeout, false, URLReporter.AddResult)
 	URLReporter.Reclaim(results)
 	return results
 }
 
-// BatchURLTestTo hands every finished result to publish; aborted tags are returned but never published.
-func BatchURLTestTo(ctx context.Context, i Box, outboundTags []string, url string, maxConcurrency int, twice bool, timeout time.Duration, publish func(*URLTestResult)) []*URLTestResult {
+// BatchURLTestTo hands every finished result to publish; aborted tags are returned but never published. traceColo asks
+// Cloudflare's trace for the colo when the test URL's own answer has no CF-RAY; that request never fails the test.
+func BatchURLTestTo(ctx context.Context, i Box, outboundTags []string, url string, maxConcurrency int, twice bool, timeout time.Duration, traceColo bool, publish func(*URLTestResult)) []*URLTestResult {
 	if timeout <= 0 {
 		timeout = URLTestTimeout
 	}
 
 	return runBatch(ctx, i, outboundTags, maxConcurrency, batchProbe[URLTestResult]{
 		run: func(ctx context.Context, tag string, outbound adapter.Outbound) *URLTestResult {
+			started := time.Now()
 			if err := awaitTunnels(ctx, i, tag); err != nil {
-				return &URLTestResult{Tag: tag, Error: err}
+				return &URLTestResult{Tag: tag, Error: err, Started: started, Finished: time.Now()}
 			}
 			client, closeClient := outboundHTTPClient(ctx, i, tag, outbound)
 			defer closeClient()
-			duration, err := urlTest(ctx, client, url, firstRequestTimeout(i, tag, twice, timeout))
+			first, regular := requestTimeouts(i, tag, twice, timeout)
+			duration, colo, err := urlTest(ctx, client, url, first)
 			if err == nil && twice {
-				duration, err = urlTest(ctx, client, url, timeout)
+				duration, colo, err = urlTest(ctx, client, url, regular)
 			}
-			return &URLTestResult{Duration: duration, Tag: tag, Error: err}
+			if err == nil && colo == "" && traceColo {
+				colo = traceCloudflareColo(ctx, client, regular)
+			}
+			return &URLTestResult{Duration: duration, Tag: tag, Error: err, Started: started, Finished: time.Now(), Colo: colo}
 		},
 		fail: func(tag string, err error) *URLTestResult {
-			return &URLTestResult{Tag: tag, Error: err}
+			now := time.Now()
+			return &URLTestResult{Tag: tag, Error: err, Started: now, Finished: now}
 		},
 		publish: publish,
 	})
 }
 
-// BatchDownloadTestTo is one cold GET per tag that must deliver bodyBytes: a tunnel MTU too large for the path
-// passes a small request and stalls bulk data.
-func BatchDownloadTestTo(ctx context.Context, i Box, outboundTags []string, url string, bodyBytes int64, maxConcurrency int, timeout time.Duration, publish func(*URLTestResult)) []*URLTestResult {
-	if timeout <= 0 {
-		timeout = URLTestTimeout
-	}
-
-	return runBatch(ctx, i, outboundTags, maxConcurrency, batchProbe[URLTestResult]{
-		run: func(ctx context.Context, tag string, outbound adapter.Outbound) *URLTestResult {
-			if err := awaitTunnels(ctx, i, tag); err != nil {
-				return &URLTestResult{Tag: tag, Error: err}
-			}
-			client, closeClient := outboundHTTPClient(ctx, i, tag, outbound)
-			defer closeClient()
-			duration, err := downloadTest(ctx, client, url, bodyBytes, firstRequestTimeout(i, tag, true, timeout))
-			return &URLTestResult{Duration: duration, Tag: tag, Error: err}
-		},
-		fail: func(tag string, err error) *URLTestResult {
-			return &URLTestResult{Tag: tag, Error: err}
-		},
-		publish: publish,
-	})
-}
-
-func downloadTest(ctx context.Context, client *http.Client, url string, bodyBytes int64, timeout time.Duration) (time.Duration, error) {
+func urlTest(ctx context.Context, client *http.Client, url string, timeout time.Duration) (time.Duration, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	begin := time.Now()
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return 0, E.New("download: HTTP ", resp.StatusCode)
-	}
-	read, err := io.CopyN(io.Discard, resp.Body, bodyBytes)
-	if read < bodyBytes {
-		if err == nil || errors.Is(err, io.EOF) {
-			return 0, E.New("download: the body ended after ", read, " of ", bodyBytes, " bytes")
-		}
-		return 0, E.Cause(err, "download stalled after ", read, " of ", bodyBytes, " bytes")
-	}
-	return time.Since(begin), nil
-}
-
-func urlTest(ctx context.Context, client *http.Client, url string, timeout time.Duration) (time.Duration, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	begin := time.Now()
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return 0, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	duration := time.Since(begin)
 	// A body closed before EOF costs the connection, and the timed request would dial cold again.
 	_, _ = io.CopyN(io.Discard, resp.Body, urlTestDrainLimit)
 	_ = resp.Body.Close()
-	return duration, nil
+	if resp.StatusCode >= http.StatusBadRequest {
+		return 0, "", fmt.Errorf("unexpected status %s", resp.Status)
+	}
+	return duration, rayColo(resp.Header.Get("CF-RAY")), nil
+}
+
+// "8a1b2c3d4e5f6789-FRA" -> "FRA".
+func rayColo(ray string) string {
+	dash := strings.LastIndexByte(ray, '-')
+	if dash < 0 {
+		return ""
+	}
+	return validColo(ray[dash+1:])
+}
+
+func traceCloudflareColo(ctx context.Context, client *http.Client, timeout time.Duration) string {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", cloudflareTraceURL, nil)
+	if err != nil {
+		return ""
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, cloudflareTraceLimit))
+	for _, line := range strings.Split(string(body), "\n") {
+		if value, found := strings.CutPrefix(strings.TrimSpace(line), "colo="); found {
+			return validColo(value)
+		}
+	}
+	return ""
+}
+
+func validColo(colo string) string {
+	if len(colo) != 3 {
+		return ""
+	}
+	for _, c := range colo {
+		if c < 'A' || c > 'Z' {
+			return ""
+		}
+	}
+	return colo
 }

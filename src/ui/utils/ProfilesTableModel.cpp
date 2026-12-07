@@ -14,7 +14,16 @@
 #include <algorithm>
 
 #include "include/configs/generate.h"
+#include "include/database/GroupsRepo.h"
 #include "include/database/ProfilesRepo.h"
+#include "include/engine/Lifecycle.h"
+
+namespace {
+    bool showsServices(const Configs::Profile &profile) {
+        const auto group = Configs::dataManager->groupsRepo->GetGroup(profile.gid);
+        return group == nullptr || group->show_services;
+    }
+}
 
 ProfilesTableModel::ProfilesTableModel(QObject *parent)
     : QAbstractTableModel(parent) {}
@@ -42,7 +51,7 @@ Qt::DropActions ProfilesTableModel::supportedDropActions() const {
 }
 
 QStringList ProfilesTableModel::mimeTypes() const {
-    return {"application/profile-row-number"};
+    return {"application/profile-id"};
 }
 
 QMimeData* ProfilesTableModel::mimeData(const QModelIndexList &indexes) const {
@@ -52,10 +61,10 @@ QMimeData* ProfilesTableModel::mimeData(const QModelIndexList &indexes) const {
     QDataStream stream(&encodedData, QIODevice::WriteOnly);
 
     if (!indexes.isEmpty()) {
-        stream << indexes.at(0).row();
+        stream << indexes.at(0).data(ProfileIdRole).toInt();
     }
 
-    mimeData->setData("application/profile-row-number", encodedData);
+    mimeData->setData("application/profile-id", encodedData);
     return mimeData;
 }
 
@@ -104,8 +113,12 @@ QVariant ProfilesTableModel::data(const QModelIndex &index, int role) const {
     if (it == m_cache.constEnd()) return {};
     const std::shared_ptr<Configs::Profile> &profile = it.value();
     if (!profile) return {};
+    if (role == ServiceItemsRole) {
+        if (index.column() != ColExitIP || !showsServices(*profile)) return {};
+        return QVariant::fromValue(ServiceCheckHtml::items(*profile));
+    }
 
-    const int startedId = Configs::dataManager->settingsRepo->started_id;
+    const int startedId = Engine::Lifecycle::ResumeTargetId();
     const bool isRunning = (profile->id == startedId);
     const ThemeTokens &tokens = themeManager()->tokens;
     QColor linkColor = !isRunning                  ? QColor()
@@ -129,30 +142,45 @@ QVariant ProfilesTableModel::data(const QModelIndex &index, int role) const {
             return address.value();
         }
         case ColName: return profile->outbound ? profile->outbound->name : QString();
-        case ColTestResult: return profile->DisplayTestResult();
+        case ColLatency: return profile->DisplayLatency();
+        case ColExitIP: return profile->DisplayExitIP();
+        case ColSpeed: return profile->DisplaySpeed();
         case ColTraffic: return profile->DisplayTraffic();
         default: return {};
         }
     }
     if (role == Qt::ToolTipRole) {
+        if (index.column() == ColType && profile->outbound && profile->outbound->invalid)
+            return QCoreApplication::translate("Validation", "Unsupported profile type \"%1\".").arg(profile->type);
         if (index.column() == ColType && Configs::dataManager->settingsRepo->show_config_security && profile->outbound) {
             const auto security = profile->outbound->EffectiveSecurity();
-            if (security.compromised) return tr("Certificate checks are turned off by the \"Skip TLS certificate authentication\" setting.");
+            if (security.compromised) return tr("Certificate checks off: \"Skip TLS certificate authentication\" is "
+                                                "set.");
             if (security.isDangerous()) return tr("This config's traffic is not properly protected.");
         }
-        if (index.column() == ColTestResult && !profile->service_checks.isEmpty()) return ServiceCheckHtml::details(*profile);
+        if (index.column() == ColExitIP && !profile->service_checks.isEmpty() && showsServices(*profile)) {
+            return ServiceCheckHtml::summaryLine(*profile);
+        }
+        if (index.column() == ColLatency && profile->latency == Configs::kLatencyInconclusive) {
+            return tr("The network was down during the test, so it says nothing about this profile.");
+        }
         return {};
     }
     if (role == Qt::ForegroundRole) {
-        if (index.column() == ColTestResult) {
-            QColor latencyColor = profile->DisplayLatencyColor();
+        if (index.column() == ColLatency) {
+            const QColor latencyColor = profile->DisplayLatencyColor();
             if (latencyColor.isValid()) return latencyColor;
         }
         if (isRunning && linkColor.isValid()) return linkColor;
         return {};
     }
-    if (role == Qt::BackgroundRole && isRunning && tokens.runningRow.isValid()) {
-        return tokens.runningRow;
+    if (role == Qt::BackgroundRole) {
+        if (isRunning && tokens.runningRow.isValid()) return tokens.runningRow;
+        if (isPinnedRow(index.row())) {
+            QColor tint = tokens.success;
+            tint.setAlphaF(0.14f);
+            return tint;
+        }
     }
     return {};
 }
@@ -164,7 +192,9 @@ QVariant ProfilesTableModel::headerData(int section, Qt::Orientation orientation
         case ColType: return tr("Type");
         case ColAddress: return tr("Address");
         case ColName: return tr("Name");
-        case ColTestResult: return tr("Test Result");
+        case ColLatency: return tr("Latency");
+        case ColExitIP: return tr("Exit IP");
+        case ColSpeed: return tr("Speed");
         case ColTraffic: return tr("Traffic");
         default: return {};
         }
@@ -209,13 +239,16 @@ namespace {
             categoryNames.insert(category["id"].toString(), category["name"].toString());
         }
         static const QRegularExpression separators(QStringLiteral("[^\\p{L}\\p{N}]+"));
+        const auto &disabled = Configs::dataManager->settingsRepo->service_check_disabled;
         QList<ProfilesTableModel::ServiceFilterKey> services;
         for (const auto &value : root["checks"].toArray()) {
             const auto check = value.toObject();
+            if (disabled.contains(check["id"].toString())) continue;
             const auto category = check["cat"].toString();
             const auto status = check["status"].toString();
             ProfilesTableModel::ServiceFilterKey service;
             service.state = status == "available" || status == "partial" ? 1 : status == "restricted" || status == "blocked" ? -1 : 0;
+            service.region = check["region"].toString().toLower();
             for (const auto &name : {check["id"].toString(), check["name"].toString(), category, categoryNames.value(category)}) {
                 if (name.isEmpty()) continue;
                 service.names << name.toLower();
@@ -246,9 +279,19 @@ void ProfilesTableModel::ensureFilterIndex() const {
     m_filterIndexBuilt = true;
     m_filterKeys.clear();
     m_filterKeys.reserve(m_profileIds.size());
+    m_serviceNames.clear();
+    m_serviceWords.clear();
     for (const auto &profile : Configs::dataManager->profilesRepo->GetProfileBatch(m_profileIds)) {
-        if (profile) m_filterKeys.insert(profile->id, makeFilterKey(profile));
+        if (profile) insertFilterKey(profile->id, makeFilterKey(profile));
     }
+}
+
+void ProfilesTableModel::insertFilterKey(int profileId, FilterKey key) const {
+    for (const auto &service : key.services) {
+        for (const auto &name : service.names) m_serviceNames.insert(name);
+        for (const auto &word : service.words) m_serviceWords.insert(word);
+    }
+    m_filterKeys.insert(profileId, std::move(key));
 }
 
 const ProfilesTableModel::FilterKey *ProfilesTableModel::filterKeyAt(int row) const {
@@ -256,6 +299,11 @@ const ProfilesTableModel::FilterKey *ProfilesTableModel::filterKeyAt(int row) co
     ensureFilterIndex();
     auto it = m_filterKeys.constFind(m_profileIds[row]);
     return it == m_filterKeys.constEnd() ? nullptr : &it.value();
+}
+
+bool ProfilesTableModel::termPicksAnyService(const QString &term) const {
+    ensureFilterIndex();
+    return termPicksService(m_serviceNames, m_serviceWords, term);
 }
 
 void ProfilesTableModel::refreshTable(const QList<int> &ids, int pinnedCount, bool mayNeedReset) {
@@ -284,7 +332,7 @@ void ProfilesTableModel::refreshProfileId(int profileId) {
     // Keep the filter key in step before dataChanged makes the proxy re-test the row.
     if (m_filterIndexBuilt) {
         if (auto profile = Configs::dataManager->profilesRepo->GetProfile(profileId)) {
-            m_filterKeys.insert(profileId, makeFilterKey(profile));
+            insertFilterKey(profileId, makeFilterKey(profile));
         }
     }
     auto r = id2row.value(profileId);
@@ -301,37 +349,26 @@ void ProfilesTableModel::invalidateAddresses() {
     emit dataChanged(index(0, ColAddress), index(static_cast<int>(m_profileIds.size()) - 1, ColAddress), {Qt::DisplayRole});
 }
 
-void ProfilesTableModel::moveProfile(int from, int to, int pinnedCount) {
-    const auto count = static_cast<int>(m_profileIds.size());
-    if (from < 0 || to < 0 || from >= count || to >= count) return;
-    m_profileIds.move(from, to);
-    int first = std::min(from, to);
-    int last = std::max(from, to);
-    for (int i = first; i <= last; ++i) id2row[m_profileIds[i]] = i;
-
-    const int oldPinned = m_pinnedCount;
-    setPinnedCount(pinnedCount);
-    if (m_pinnedCount != oldPinned) {
-        // The divider under the last pinned row moves with the count.
-        first = std::max(std::min({first, oldPinned - 1, m_pinnedCount - 1}), 0);
-        last = std::max({last, oldPinned - 1, m_pinnedCount - 1});
-    }
-    emit dataChanged(index(first, 0), index(last, ColumnCount - 1));
-}
-
 int ProfilesTableModel::indexOfProfile(int id) {
     if (id2row.contains(id)) return id2row.value(id);
     return -1;
 }
 
-int ProfilesTableModel::columnOfSort(GroupSortMethod::GroupSortMethod method) {
-    switch (method) {
+int ProfilesTableModel::columnOfSort(const Configs::Group &group) {
+    switch (group.sort.method) {
     case GroupSortMethod::ByType:
     case GroupSortMethod::BySecurity: return ColType;
     case GroupSortMethod::ByAddress: return ColAddress;
     case GroupSortMethod::ByName: return ColName;
+    case GroupSortMethod::ByLatency: return ColLatency;
     case GroupSortMethod::ByTestResult:
-    case GroupSortMethod::ByLatency: return ColTestResult;
+        switch (group.test_sort_by) {
+        case Configs::testBy::latency: return ColLatency;
+        case Configs::testBy::ipOut: return ColExitIP;
+        case Configs::testBy::dlSpeed:
+        case Configs::testBy::ulSpeed: return ColSpeed;
+        default: return -1;
+        }
     case GroupSortMethod::ByTraffic: return ColTraffic;
     default: return -1;
     }
@@ -342,7 +379,9 @@ GroupSortMethod::GroupSortMethod ProfilesTableModel::sortOfColumn(int column) {
     case ColType: return GroupSortMethod::ByType;
     case ColAddress: return GroupSortMethod::ByAddress;
     case ColName: return GroupSortMethod::ByName;
-    case ColTestResult: return GroupSortMethod::ByTestResult;
+    case ColLatency: return GroupSortMethod::ByLatency;
+    case ColExitIP:
+    case ColSpeed: return GroupSortMethod::ByTestResult;
     case ColTraffic: return GroupSortMethod::ByTraffic;
     default: return GroupSortMethod::Raw;
     }
@@ -350,7 +389,7 @@ GroupSortMethod::GroupSortMethod ProfilesTableModel::sortOfColumn(int column) {
 
 bool ProfilesTableModel::isStartedRow(int sourceRow) const {
     return sourceRow >= 0 && sourceRow < m_profileIds.size()
-        && m_profileIds[sourceRow] == Configs::dataManager->settingsRepo->started_id;
+        && m_profileIds[sourceRow] == Engine::Lifecycle::ResumeTargetId();
 }
 
 bool ProfilesTableModel::endsPinnedBlock(const QModelIndex &index) {
