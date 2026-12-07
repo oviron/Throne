@@ -4,6 +4,8 @@
 #include <QObject>
 #include <QSet>
 
+#include <variant>
+
 #include "include/global/Validation.hpp"
 
 namespace Configs {
@@ -99,25 +101,40 @@ namespace Configs {
         return custom;
     }
 
+    // The sing-box format of a remote rule-set URL; empty when it names neither a .srs nor a .json file.
+    inline QString rule_set_url_format(const QUrl &url)
+    {
+        if (!url.isValid()) return {};
+        const QString name = url.fileName();
+        if (name.contains(".srs")) return QStringLiteral("binary");
+        if (name.endsWith(".json", Qt::CaseInsensitive)) return QStringLiteral("source");
+        return {};
+    }
+
     inline QString get_rule_set_name(QString ruleSet)
     {
-        if (auto url = QUrl(ruleSet); url.isValid() && url.fileName().contains(".srs"))
+        if (auto url = QUrl(ruleSet); !rule_set_url_format(url).isEmpty())
         {
-            return url.fileName().replace(".srs", "-srs") + "-" + QString::number(qHash(url.toEncoded()));
+            return url.fileName().replace(".srs", "-srs").replace(".json", "-json", Qt::CaseInsensitive) + "-" + QString::number(qHash(url.toEncoded()));
         }
         return ruleSet;
     }
+
+    struct RouteRuleAttribute;
 
     class RouteRule {
     public:
         RouteRule() = default;
 
         RouteRule(const RouteRule& other);
+        RouteRule& operator=(const RouteRule& other) = default;
 
         QString name = "";
         int type = custom;
         // Kept in the profile but left out of the generated config.
         bool disabled = false;
+        // Came from the profile's remote source, so the next update replaces it. Local state, never shared.
+        bool remote = false;
         QString ip_version;
         QString network;
         QString protocol;
@@ -171,6 +188,8 @@ namespace Configs {
 
         [[nodiscard]] QJsonObject get_rule_json(bool forView = false, const QString& outboundTag = "");
         [[nodiscard]] QJsonObject to_share_json();
+        // Every attribute, in get_attributes() order, whatever the OS.
+        static const QList<RouteRuleAttribute>& attribute_table();
         static QStringList get_attributes();
         static QStringList tab_attributes();
         [[nodiscard]] static bool is_attribute_at_default(const RouteRule& rule, const QString& attr);
@@ -197,5 +216,38 @@ namespace Configs {
         [[nodiscard]] QList<RuleIssue> validate() const;
         // The (attr, related, severity) shapes validate() reports cross-field problems in.
         [[nodiscard]] static QList<RuleIssue> cross_checks();
+    };
+
+    // action and outbound have no member: their values are read and written by hand.
+    struct RouteRuleAttribute {
+        enum Flag { Match = 1, NoTab = 2, NotOnDarwin = 4 };
+        // How get_rule_json writes a set value; Plain writes a flag as true, text trimmed and a list's non-blank items.
+        enum class Json { Plain, Number, PositiveNumber, Numbers, RuleSets, ByHand };
+
+        QString name;
+        std::variant<std::monostate, QString RouteRule::*, QStringList RouteRule::*, bool RouteRule::*> member;
+        inputType input = text;
+        int flags = 0;
+        QStringList scope;
+        // Holds text, a JSON array or 0/1, by the member's type; null when not persisted.
+        const char* column = nullptr;
+        Json json = Json::Plain;
+        // get_rule_json writes it only alongside this key.
+        QString needs;
+        // When a text value is at its default; isEmpty() when null.
+        bool (*unset)(const QString& value) = nullptr;
+        QStringList (*values)() = nullptr;
+        QString (*check)(const QString& value, Validation::Severity* severity) = nullptr;
+
+        template<typename T>
+        [[nodiscard]] T* field(RouteRule& rule) const {
+            const auto ptr = std::get_if<T RouteRule::*>(&member);
+            return ptr != nullptr ? &(rule.*(*ptr)) : nullptr;
+        }
+        template<typename T>
+        [[nodiscard]] const T* field(const RouteRule& rule) const {
+            const auto ptr = std::get_if<T RouteRule::*>(&member);
+            return ptr != nullptr ? &(rule.*(*ptr)) : nullptr;
+        }
     };
 } // namespace Configs

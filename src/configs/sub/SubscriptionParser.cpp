@@ -3,7 +3,9 @@
 #include "include/configs/ParseDiagnostics.h"
 #include "include/configs/common/DnsTunnel.h"
 #include "include/configs/common/OutboundFactory.h"
+#include "include/configs/common/Protocols.h"
 #include "include/configs/common/utils.h"
+#include "include/configs/common/xrayStreamSetting.h"
 #include "include/configs/sub/SubscriptionScan.hpp"
 #include "include/configs/sub/clash.hpp"
 #include "include/configs/sub/vpnFileImport.hpp"
@@ -47,77 +49,17 @@ namespace Subscription {
             invalid,
         };
 
-        struct Protocol {
-            const char *type;
-            const char *schemes[4];
-            const char *singbox[2];
-            const char *clash[2];
-        };
-
-        constexpr Protocol kProtocols[] = {
-            {"socks", {"socks5://", "socks4://", "socks4a://", "socks://"}, {"socks"}, {"socks5"}},
-            {"http", {"http://", "https://"}, {"http"}, {"http"}},
-            {"shadowsocks", {"ss://"}, {"shadowsocks"}, {"ss"}},
-            {"vmess", {"vmess://"}, {"vmess"}, {"vmess"}},
-            {"vless", {"vless://"}, {"vless"}, {"vless"}},
-            {"trojan", {"trojan://"}, {"trojan"}, {"trojan"}},
-            {"anytls", {"anytls://"}, {"anytls"}, {"anytls"}},
-            {"mieru", {"mierus://", "mieru://"}, {"mieru"}, {}},
-            {"snell", {"snell://"}, {"snell"}, {"snell"}},
-            {"hysteria", {"hysteria://", "hysteria2://", "hy2://"}, {"hysteria", "hysteria2"}, {"hysteria", "hysteria2"}},
-            {"tuic", {"tuic://"}, {"tuic"}, {"tuic"}},
-            {"juicity", {"juicity://"}, {"juicity"}, {}},
-            {"trusttunnel", {"tt://"}, {"trusttunnel"}, {}},
-            {"shadowtls", {"shadowtls://"}, {"shadowtls"}, {}},
-            {"wireguard", {"awg://", "wg://", "wireguard://"}, {"wireguard"}, {"wireguard"}},
-            {"masque", {}, {"masque"}, {"masque"}},
-            {"ssh", {"ssh://"}, {"ssh"}, {"ssh"}},
-            {"naive", {"naive+https://", "naive+quic://"}, {"naive"}, {}},
-            // dnst:// links of the masterdns transport go to masterdns, see link().
-            {"dnstt", {"dnst://", "slipnet://", "slipnet-enc://", "slipnet-bundle-enc://"}, {"dnstt"}, {}},
-            {"masterdns", {"masterdns://", "stormdns://"}, {"masterdns"}, {}},
-        };
-
-        const char *typeForScheme(std::string_view link) {
-            for (const auto &p : kProtocols) {
-                for (const char *scheme : p.schemes) {
-                    if (scheme != nullptr && link.starts_with(scheme)) return p.type;
-                }
-            }
-            return nullptr;
-        }
-
-        const char *typeForSingBox(const QString &type) {
-            for (const auto &p : kProtocols) {
-                for (const char *name : p.singbox) {
-                    if (name != nullptr && type == QLatin1String(name)) return p.type;
-                }
-            }
-            return nullptr;
-        }
-
-        const char *typeForClash(const std::string &type) {
-            for (const auto &p : kProtocols) {
-                for (const char *name : p.clash) {
-                    if (name != nullptr && type == name) return p.type;
-                }
-            }
-            return nullptr;
-        }
-
-        // The links' REALITY preference (useXrayVless), limited to the networks Xray runs REALITY over; sing-box also carries ws.
-        bool clashRealityOnXray(const clash::Proxies &out) {
-            if (!out.tls || out.reality_opts.public_key.empty()) return false;
-            if (Configs::dataManager->settingsRepo->xray_vless_preference == Configs::Xray::XhttpOnly) return false;
-            return out.network.empty() || out.network == "tcp" || out.network == "grpc";
-        }
-
-        // sing-box VLESS rejects the vision-udp443 flow; Xray accepts it.
         bool clashUsesXrayVless(const clash::Proxies &out) {
+            if (out.type != "vless") return false;
             const auto flow = QString::fromStdString(out.flow).trimmed().toLower();
-            const bool singBoxFlow = flow.isEmpty() || flow == "none" || flow == "xtls-rprx-vision";
-            return out.type == "vless" && (out.network == "xhttp" || (!out.encryption.empty() && out.encryption != "none")
-                                           || !singBoxFlow || clashRealityOnXray(out));
+            Configs::VlessTraits traits;
+            // Not NormalizeXrayNetwork: xrayStreamSetting::ParseFromClash folds only tcp.
+            traits.transport = out.network == "tcp" ? QStringLiteral("raw") : QString::fromStdString(out.network);
+            traits.reality = out.tls && !out.reality_opts.public_key.empty();
+            // sing-box VLESS rejects the vision-udp443 flow; Xray accepts it.
+            traits.xrayOnly = (!out.encryption.empty() && out.encryption != "none")
+                              || !(flow.isEmpty() || flow == "none" || flow == "xtls-rprx-vision");
+            return Configs::useXrayVless(traits);
         }
 
         // Non-proxy entries every full config carries; skipping them is not worth a report.
@@ -752,19 +694,38 @@ namespace Subscription {
 
         class Parser {
         public:
-            explicit Parser(const ParseSink &sink) : sink(sink) {}
+            Parser(const ParseSink &sink, QString fileName) : sink(sink), fileName(std::move(fileName)) {}
 
             void document(std::string_view raw, bool allowBase64, bool needParse, int depth, const QString &overrideName = QString());
 
+            // Names a lone unnamed profile after the file, then hands it to the sink.
+            void finish() {
+                if (held != nullptr) setNameIfEmpty(*held, {fileName});
+                release();
+            }
+
         private:
             const ParseSink &sink;
+            const QString fileName;
+            // A file's first profile waits until it is known to be the only one.
+            ProfilePtr held;
             int produced = 0;
             int reported = 0;
 
             void produce(ProfilePtr ent) {
                 if (ent == nullptr) return;
                 ++produced;
+                if (!fileName.isEmpty() && produced == 1) {
+                    held = std::move(ent);
+                    return;
+                }
+                release();
                 if (sink.profile) sink.profile(std::move(ent));
+            }
+
+            void release() {
+                if (held != nullptr && sink.profile) sink.profile(std::move(held));
+                held.reset();
             }
 
             // `source` is a callable: labels are only built for items that have something to report.
@@ -816,8 +777,8 @@ namespace Subscription {
             void clash(std::string_view text);
             void clashProxy(const fkyaml::node &node, int index);
             void wireguardFile(std::string_view text, const QString &overrideName);
-            void openVpnFile(std::string_view text);
-            void openConnectProfile(std::string_view text);
+            void openVpnFile(std::string_view text, const QString &fallbackName);
+            void openConnectProfile(std::string_view text, const QString &fallbackName);
             void link(std::string_view line, int depth, const QString &overrideName);
             void jsonLink(const QString &str, bool throneAdd);
             void vpnLink(const QString &str, int depth);
@@ -866,13 +827,14 @@ namespace Subscription {
                 return;
             }
 
+            // At depth 0 the whole file is this one config.
             if (looksLikeOvpnConfig(text)) {
-                openVpnFile(text);
+                openVpnFile(text, depth == 0 ? fileName : QString());
                 return;
             }
 
             if (looksLikeOpenConnectProfile(text)) {
-                openConnectProfile(text);
+                openConnectProfile(text, depth == 0 ? fileName : QString());
                 return;
             }
 
@@ -948,15 +910,15 @@ namespace Subscription {
                     return;
                 }
                 const auto type = out["type"].toString();
-                const char *profileType = typeForSingBox(type);
-                if (profileType == nullptr) {
+                const auto *protocol = Configs::Protocols::ForSingBox(type);
+                if (protocol == nullptr) {
                     if (isSingBoxInfraType(type)) return;
                     report(source, false, {parserWarning(type.isEmpty()
                         ? QCoreApplication::translate("Validation", "Missing \"type\".")
                         : QCoreApplication::translate("Validation", "Unsupported sing-box type \"%1\".").arg(type))});
                     return;
                 }
-                auto ent = Configs::ProfilesRepo::NewProfile(profileType);
+                auto ent = Configs::ProfilesRepo::NewProfile(protocol->Id());
                 Validation::Issues issues;
                 const bool parsed = scoped([&] { return ent->outbound->ParseFromJson(out); }, issues);
                 accept(ent, parsed, std::move(issues), source);
@@ -977,6 +939,8 @@ namespace Subscription {
                     auto cfg = c.toObject();
                     if (!cfg.contains("outbounds")) continue;
                     // Throne injects its own bridge inbound; the bundled ones only risk port-bind conflicts.
+                    // Their rules (often the only way into a balancer) must keep matching, now via the bridge.
+                    Configs::RouteXrayListenerRulesViaBridge(cfg);
                     cfg.remove("inbounds");
                     auto ent = Configs::ProfilesRepo::NewProfile("custom");
                     ent->Custom()->type = Configs::Custom::CustomXrayFullConfig;
@@ -996,11 +960,46 @@ namespace Subscription {
             } else {
                 return;
             }
-            int index = 0;
-            for (const auto &o : outbounds) {
-                ++index;
-                if (!o.isObject()) continue;
-                xrayOutbound(o.toObject(), index);
+            // An outbound another one dials through is a link of that chain, not a server of its own.
+            QHash<QString, qsizetype> byTag;
+            QList<QStringList> dialers;
+            QSet<QString> linked;
+            for (qsizetype i = 0; i < outbounds.size(); ++i) {
+                const auto out = outbounds[i].toObject();
+                const auto tag = out["tag"].toString();
+                dialers << Configs::XrayDialerProxyTags(out);
+                for (const auto &next : std::as_const(dialers.last())) {
+                    if (next != tag) linked.insert(next);
+                }
+                if (!tag.isEmpty() && !byTag.contains(tag)) byTag.insert(tag, i);
+            }
+            for (qsizetype i = 0; i < outbounds.size(); ++i) {
+                const int index = static_cast<int>(i) + 1;
+                const auto out = outbounds[i].toObject();
+                const auto tag = out["tag"].toString();
+                if (out.isEmpty() || isXrayInfraProtocol(out["protocol"].toString())) continue;
+                if (!tag.isEmpty() && linked.contains(tag)) continue;
+                QJsonArray chain{out};
+                QSet<QString> seen{tag};
+                auto pending = dialers[i];
+                while (!pending.isEmpty()) {
+                    const auto next = pending.takeFirst();
+                    if (seen.contains(next) || !byTag.contains(next)) continue;
+                    seen.insert(next);
+                    const auto at = byTag.value(next);
+                    chain.append(outbounds[at]);
+                    pending << dialers[at];
+                }
+                if (chain.size() == 1) {
+                    xrayOutbound(out, index);
+                    continue;
+                }
+                // Only the outbounds go: with no routing Xray sends everything to the first one, the head of the chain.
+                auto ent = Configs::ProfilesRepo::NewProfile("custom");
+                ent->Custom()->type = Configs::Custom::CustomXrayFullConfig;
+                ent->Custom()->config = QJsonObject2QString(QJsonObject{{"outbounds", chain}}, false);
+                if (!tag.isEmpty()) ent->Custom()->name = tag;
+                accept(ent, true, {}, [&] { return xraySource(tag, index); });
             }
         }
 
@@ -1106,11 +1105,11 @@ namespace Subscription {
                 Configs::ParseDiag::Scope scope;
                 const auto out = node.get_value<clash::Proxies>();
                 name = QString::fromStdString(out.name);
-                if (const char *profileType = typeForClash(out.type); profileType == nullptr) {
+                if (const auto *protocol = Configs::Protocols::ForClash(out.type); protocol == nullptr) {
                     infra = isClashInfraType(out.type);
                     unsupported = QString::fromStdString(out.type);
                 } else {
-                    ent = Configs::ProfilesRepo::NewProfile(clashUsesXrayVless(out) ? "xrayvless" : profileType);
+                    ent = Configs::ProfilesRepo::NewProfile(clashUsesXrayVless(out) ? QLatin1String("xrayvless") : protocol->Id());
                     parsed = ent->outbound->ParseFromClash(out);
                 }
                 issues = scope.take();
@@ -1148,9 +1147,11 @@ namespace Subscription {
             });
         }
 
-        void Parser::openVpnFile(std::string_view text) {
+        // fallbackName is set before the parse: the config's friendly name overrides it, the server host only fills an empty one.
+        void Parser::openVpnFile(std::string_view text, const QString &fallbackName) {
             QStringList problems;
             auto ent = Configs::ProfilesRepo::NewProfile("openvpn");
+            ent->outbound->name = fallbackName;
             Validation::Issues issues;
             const bool ok = scoped([&] { return Configs::ParseOvpnConfig(toQString(text), *ent->OpenVPN(), &problems); }, issues);
             appendImporterNotes(issues, problems, ok);
@@ -1159,7 +1160,7 @@ namespace Subscription {
             });
         }
 
-        void Parser::openConnectProfile(std::string_view text) {
+        void Parser::openConnectProfile(std::string_view text, const QString &fallbackName) {
             QStringList problems;
             const auto str = toQString(text);
             const auto kind = [] { return QCoreApplication::translate("Validation", "OpenConnect profile"); };
@@ -1183,6 +1184,8 @@ namespace Subscription {
             }
 
             auto ent = Configs::ProfilesRepo::NewProfile("openconnect");
+            // As in openVpnFile: the server address only fills an empty name.
+            ent->outbound->name = fallbackName;
             Validation::Issues issues;
             const bool ok = scoped([&] { return Configs::ParseOpenConnectProfile(str, *ent->OpenConnect(), &problems); }, issues);
             appendImporterNotes(issues, problems, ok);
@@ -1205,13 +1208,13 @@ namespace Subscription {
                 return;
             }
 
-            const char *profileType = typeForScheme(line);
-            if (profileType == nullptr) {
+            const auto *protocol = Configs::Protocols::ForLink(line);
+            if (protocol == nullptr) {
                 if (isRoutingLink(line)) return;
                 if (const auto scheme = linkScheme(line); !scheme.empty() && sink.report) {
                     const auto written = toQString(scheme);
                     const auto lower = written.toLower();
-                    const bool known = lower == "json" || typeForScheme((lower + "://").toStdString()) != nullptr;
+                    const bool known = lower == "json" || Configs::Protocols::ForLink((lower + "://").toStdString()) != nullptr;
                     const auto message = known
                         ? QCoreApplication::translate("Validation", "Write the link type in lower case: \"%1://\", not \"%2://\".").arg(lower, written)
                         : QCoreApplication::translate("Validation", "Unsupported link type \"%1://\".").arg(written);
@@ -1226,12 +1229,12 @@ namespace Subscription {
             } else if (line.starts_with("dnst://") && Configs::DnstLinkTransport(str) == QLatin1String("masterdns")) {
                 ent = Configs::ProfilesRepo::NewProfile("masterdns");
             } else {
-                ent = Configs::ProfilesRepo::NewProfile(profileType);
+                ent = Configs::ProfilesRepo::NewProfile(protocol->Id());
             }
             Validation::Issues issues;
             const bool parsed = scoped([&] { return ent->outbound->ParseFromLink(str); }, issues);
 
-            if (parsed && std::string_view(profileType) == "wireguard") setNameIfEmpty(*ent, {overrideName});
+            if (parsed && protocol->id == "wireguard") setNameIfEmpty(*ent, {overrideName});
 
             accept(ent, parsed, std::move(issues), [&] { return linkSource(str, ent->outbound.get()); });
         }
@@ -1276,7 +1279,7 @@ namespace Subscription {
                     damaged(refusal);
                     return;
                 }
-                ent = Configs::ProfilesRepo::NewProfile(type == "hysteria2" ? QStringLiteral("hysteria") : type);
+                ent = Configs::ProfilesRepo::NewProfile(Configs::Protocols::Canonical(type));
             }
             if (ent->outbound->invalid) {
                 damaged(type.isEmpty() ? QCoreApplication::translate("Validation", "Missing \"type\".")
@@ -1369,7 +1372,7 @@ namespace Subscription {
         }
     }
 
-    void ParseDocument(QByteArray body, const ParseSink &sink) {
+    void ParseDocument(QByteArray body, const ParseSink &sink, const QString &fileName) {
         scan::trimInPlace(body);
         if (body.isEmpty()) return;
 
@@ -1379,8 +1382,9 @@ namespace Subscription {
             if (auto decoded = QByteArray::fromBase64(body); !decoded.isEmpty()) body = std::move(decoded);
         }
 
-        Parser parser(sink);
+        Parser parser(sink, fileName);
         parser.document(scan::view(body), false, true, 0);
+        parser.finish();
     }
 
     QString ShippedRoutingLink(QByteArray body) {

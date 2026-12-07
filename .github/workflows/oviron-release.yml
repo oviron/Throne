@@ -16,17 +16,57 @@ on:
 
 env:
   TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
-  GO_VERSION: "1.27.3"
+  GO_VERSION: "1.27.4"
   PROTOC_VERSION: "36.2"
 
 jobs:
+  # The dashboard bundles Noto Color Emoji (5.7 MB of its 8.2 MB) for the flags Windows can't draw. Other emoji fall
+  # back to the system font, so only the flags are kept.
+  dashboard:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checking out the web dashboard
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: SagerNet/sing-box-dashboard
+          ref: gh-pages
+          path: dashboard
+      - name: Cutting the emoji font down to flags
+        run: |
+          shopt -s nullglob
+          fonts=(dashboard/assets/noto-color-emoji-*.woff2)
+          [ ${#fonts[@]} -gt 0 ] || echo "::warning::The web dashboard no longer bundles noto-color-emoji; nothing was cut down"
+          # Regional indicators, the flag emoji, and the parts of the tag and ZWJ flag sequences.
+          # lxml is what lets pyftsubset cut the font's SVG table.
+          for font in "${fonts[@]}"; do
+            if pipx run --spec 'fonttools[woff,lxml]==4.68.0' pyftsubset "$font" --output-file="$font.flags" --flavor=woff2 \
+                --layout-features='*' --unicodes='U+1F1E6-1F1FF,U+1F3F3,U+1F3F4,U+1F3C1,U+1F6A9,U+1F38C,U+E0020-E007F,U+200D,U+FE0F,U+2620,U+26A7,U+1F308'; then
+              mv "$font.flags" "$font"
+            else
+              rm -f "$font.flags"
+              echo "::warning::Cutting $font down to flags failed; the full font ships"
+            fi
+          done
+          # cmake globs res/dashboard at configure time and silently ships nothing if it is empty.
+          test -f dashboard/index.html
+      - name: Uploading Artifact
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Dashboard-${{ github.sha }}
+          path: dashboard
+          if-no-files-found: error
+
   macos-arm64:
+    needs: dashboard
     runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
     permissions:
       contents: read
     env:
       DEST: ${{ github.workspace }}/deployment/darwin-arm64
       DEST_SUFFIX: darwin-arm64
+      ARCH: arm64
     steps:
       - name: Checking out sources
         uses: actions/checkout@v7.0.1
@@ -60,22 +100,15 @@ jobs:
           # deploy_macos.sh takes the core from the tarball the upstream build-go job uploads.
           mkdir -p download-artifact
           tar czf download-artifact/artifacts.tgz ./deployment
-      - name: Checking out the web dashboard
-        uses: actions/checkout@v7.0.1
+      - name: Downloading the web dashboard
+        uses: actions/download-artifact@v8.0.2
         with:
-          repository: SagerNet/sing-box-dashboard
-          ref: gh-pages
-          path: dashboard-src
-      - name: Bundling the web dashboard
-        shell: bash
-        run: |
-          rm -rf dashboard-src/.git
-          cp -R dashboard-src/. res/dashboard/
-          test -f res/dashboard/index.html
+          name: Dashboard-${{ github.sha }}
+          path: res/dashboard
       - name: Install Qt
         uses: jurplel/install-qt-action@v4.5.0
         with:
-          version: "6.12.0"
+          version: "6.12.1"
           setup-python: true
           cache: true
           cache-key-prefix: QtCache-darwin-arm64
@@ -158,8 +191,12 @@ jobs:
           compression-level: 0
 
   windows-amd64:
-    needs: windows-amd64-go
-    runs-on: windows-latest
+    needs:
+      - windows-amd64-go
+      - dashboard
+    # x64 stays on VS 2022 (MSVC 14.44), the toolset buildqt builds Qt with: MSVC 14.52 on windows-latest put AVX
+    # instructions into SSE2 code, and the build crashed at startup on CPUs without AVX (#2175).
+    runs-on: windows-2022
     permissions:
       contents: read
     env:
@@ -171,18 +208,11 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - name: Checking out the web dashboard
-        uses: actions/checkout@v7.0.1
+      - name: Downloading the web dashboard
+        uses: actions/download-artifact@v8.0.2
         with:
-          repository: SagerNet/sing-box-dashboard
-          ref: gh-pages
-          path: dashboard-src
-      - name: Bundling the web dashboard
-        shell: bash
-        run: |
-          rm -rf dashboard-src/.git || true
-          cp -R dashboard-src/. res/dashboard/
-          test -f res/dashboard/index.html
+          name: Dashboard-${{ github.sha }}
+          path: res/dashboard
       # What ilammy/msvc-dev-cmd did: export the environment vcvarsall.bat sets up to the later steps.
       - name: Install MSVC compiler
         shell: pwsh
@@ -210,7 +240,7 @@ jobs:
       - name: Download Qt and OpenSSL
         shell: bash
         run: |
-          curl -L -o qt.7z https://github.com/throneproj/buildqt/releases/download/Qt_6.12.0/Qt_6.12.0_x64.7z
+          curl -L -o qt.7z https://github.com/throneproj/buildqt/releases/download/Qt_6.12.1/Qt_6.12.1_x64.7z
           curl -L -o openssl.7z https://github.com/throneproj/env_windows_legacy/releases/download/latest/openssl_x64.7z
       - name: Generate MakeFile and Build
         shell: bash

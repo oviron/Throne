@@ -14,6 +14,7 @@
 #include <QtDBus>
 #endif
 
+#include <array>
 #include <deque>
 #include <optional>
 #include <QKeyEvent>
@@ -51,6 +52,7 @@
 namespace Configs {
     enum simpleAction : int;
     struct SimpleTarget;
+    struct IpListEntry;
 }
 
 namespace Engine {
@@ -66,12 +68,14 @@ class TrayProfileSelector;
 class TrayOtpCodes;
 class GlobalHotkeys;
 class DialogVpnAuth;
-class DialogScanner;
 class DialogIpLists;
 class DialogRuleTester;
 class CommandPalette;
 
-namespace Qv2ray::ui { class SyntaxHighlighter; }
+namespace Qv2ray::ui {
+    class SyntaxHighlighter;
+    enum class LogLevel : quint8;
+}
 namespace SettingsIndex { struct Item; }
 
 QT_BEGIN_NAMESPACE
@@ -112,6 +116,9 @@ public:
     void updateTabToolTip(int gid);
 
     void refresh_status(const QString &traffic_update = "");
+
+    // After the custom tray icons on disk changed.
+    void refreshTrayIcon();
 
     // Lines of the config about to run; must arrive before its first add_traffic_point.
     void set_traffic_lines(const QList<Stats::TrafficLine> &lines);
@@ -154,8 +161,6 @@ public:
 
     void showIpListsDialog(int selectListId = -1);
 
-    void showScannerDialog();
-
     void refreshScannerDataView(bool force = false);
 
 signals:
@@ -181,10 +186,6 @@ private slots:
     void on_menu_preset_settings_triggered();
 
     void on_menu_otp_manager_triggered();
-
-    void on_menu_scanner_triggered();
-
-    void on_menu_find_settings_triggered();
 
     void on_menu_integration_settings_triggered();
 
@@ -234,6 +235,16 @@ private slots:
 
     void on_profilesTableView_customContextMenuRequested(const QPoint &pos);
 
+    void showProfilesContextMenu(const QPoint &pos);
+
+    void on_menu_server_aboutToHide();
+
+    void on_menu_edit_triggered();
+
+    void on_menu_find_warp_endpoint_triggered();
+
+    void on_menu_add_subscription_triggered();
+
     void on_tabWidget_currentChanged(int index);
 
     void on_tabWidget_customContextMenuRequested(const QPoint& p);
@@ -246,11 +257,17 @@ private:
     ProfilesFilterProxyModel *profilesFilterModel = nullptr;
     TrayIcon *tray = nullptr;
     QMenu *trayMenu = nullptr;
+    QAction *trayStatusAction = nullptr;
     QAction *trayConnectAction = nullptr;
+    QAction *trayProfileAction = nullptr;
+    QAction *trayRoutingAction = nullptr;
     QPointer<TrayProfileSelector> traySelector;
     void openTraySelector(bool routing);
     QPointer<TrayOtpCodes> trayOtpCodes;
     void openTrayOtpCodes();
+    void setupTrayMenu();
+    // DBusMenu may never send aboutToShow, so state changes call this instead.
+    void refreshTrayMenu();
     QThreadPool *parallelCoreCallPool = new QThreadPool(this);
     // Engine::host()'s objects, in mainwindow_engine_control.cpp.
     Engine::ConnectionManager *connection() const;
@@ -287,6 +304,8 @@ private:
     int toolTipID;
     class LiveChart *trafficChart = nullptr;
     QList<Stats::TrafficLine> m_trafficLines;
+    // Route, aux and "other" lines summed into Proxy because the graph shows only Proxy and Direct.
+    bool m_trafficFolded = false;
     QTimer *m_trafficGraphSaveDebounce = nullptr;
     QAction *m_trafficStatsChartAction = nullptr;
     using LiveRates = Engine::LiveRates;
@@ -307,10 +326,7 @@ private:
     bool m_profilesTableHadFocus = false;
     int m_profilesScrollValue = 0;
 
-    QStringList includeKeywords;
-    QStringList excludeKeywords;
-    QRegularExpression includeCombined;
-    QRegularExpression excludeCombined;
+    QRegularExpression logHidePattern;
     QMutex logMutex;
     QQueue<QString> logQueue;
     QWaitCondition logWaiter;
@@ -324,24 +340,21 @@ private:
     // while the user is scrolled up, arrivals wait in m_logHeld so the view stays frozen.
     struct LogLine {
         QString text;
+        Qv2ray::ui::LogLevel level{};
         bool visible = true;
     };
     std::deque<LogLine> m_logLines;
     std::deque<QString> m_logHeld;
     bool m_logFollow = true;
     QRegularExpression m_logSearch;
+    // One bit per LogLevel: what the chips select, and what the view is filtered by (all while the bar is hidden).
+    quint8 m_logLevelChoice = 0x0F;
+    quint8 m_logLevelFilter = 0x0F;
+    std::array<int, 4> m_logLevelCounts{};
+    std::array<QToolButton *, 4> logLevelChips{};
     QTimer *m_logSearchDebounce = nullptr;
     QToolButton *logFilterButton = nullptr;
     QToolButton *logJumpLatestButton = nullptr;
-
-    struct LogFilter {
-        bool enableInclude = false;
-        bool enableExclude = false;
-        QStringList includeKeywords;
-        QStringList excludeKeywords;
-        QRegularExpression includeCombined;
-        QRegularExpression excludeCombined;
-    };
 
     void append_log(const QString &log);
 
@@ -351,6 +364,14 @@ private:
     void flush_log_batch();
 
     void setupLogView();
+
+    void setupThemedIcons();
+
+    void pushLogLine(QString &&text);
+
+    [[nodiscard]] bool logLineVisible(const LogLine &line) const;
+
+    void refreshLogLevelChips();
 
     void releaseHeldLogs();
 
@@ -365,8 +386,6 @@ private:
 
     void updateLogStatus();
 
-    bool should_print_log(const QString &log, const LogFilter &filter);
-
     void updateLogFilterFields();
 
     void setLogHighlighter(bool darkMode);
@@ -375,12 +394,17 @@ private:
 
     QList<int> get_now_selected_list();
     void refresh_startstop_button();
+    void refresh_window_title();
+    void refresh_tray_tooltip();
     void refresh_pin_action();
     void refresh_action_states();
 
-    // View slots of ConnectionManager and VpnAuthController, in mainwindow_view.cpp.
-    void addRunMarker(qint64 monoMs, Engine::RunMarker kind, const QString &name);
+    // The one selected profile when it is a WARP profile, else nullptr.
+    std::shared_ptr<Configs::Profile> warpFinderTarget();
 
+    void applyFoundWarpEndpoint(int profileId, const Configs::IpListEntry &entry, bool junk, bool http2);
+
+    // View slots of ConnectionManager and VpnAuthController, in mainwindow_view.cpp.
     void showRestartReasons();
 
     void showVpnEndpointStatus(const QString &summary, const QString &detail, bool problem);
@@ -412,6 +436,9 @@ private:
 
     void dialog_message_impl(MwMessage cmd, const QStringList &args);
 
+    // The SettingsSchema Ui bits in effects, for a settings commit.
+    void applySettingsUi(quint32 effects);
+
     void handle_deeplink_impl(const QString &url);
 
     void handle_addsub(const QString &url, const QString &name);
@@ -428,12 +455,14 @@ private:
 
     void refresh_proxy_list_column_size();
 
+    void editProfileColumnOrder();
+
     void refresh_sort_indicator();
 
     // Keeps the current group sorted by `action` from now on.
     void sortCurrentGroup(GroupSortAction action);
 
-    void stopSortingCurrentGroup();
+    void restoreOriginalOrder();
 
     void refresh_proxy_list_impl(const QList<int> &ids = {}, bool mayNeedReset = false);
 
@@ -506,10 +535,6 @@ private:
 
     void revealSetting(const SettingsIndex::Item &item);
 
-    void applyUiMode();
-
-    void setSimpleMode(bool simple);
-
     // Takes or frees the one-settings-dialog slot (dialog_is_using) and lets an open command palette catch up.
     void setDialogInUse(bool inUse);
 
@@ -520,9 +545,10 @@ private:
     void confirm_disable_kill_switch();
 
     QPointer<QMessageBox> m_killSwitchDialog;
+    // The last box each EnginePolicy method opened, keyed by the method's name; at most one is open per method.
+    QHash<QString, QPointer<QMessageBox>> m_policyBoxes;
 
     QPointer<DialogVpnAuth> m_vpnAuthDialog;
-    QPointer<DialogScanner> m_scannerDialog;
     QPointer<DialogIpLists> m_ipListsDialog;
     QPointer<DialogRuleTester> m_ruleTesterDialog;
     QHash<int, QString> m_scannerNames;
@@ -535,6 +561,10 @@ private:
     void setupConnectionList();
 
     void setupTrafficGraph();
+
+    void show_traffic_graph_options();
+
+    void setupRoutingMenu();
 
     void refresh_traffic_graph_settings();
 
@@ -576,7 +606,7 @@ private:
     // EnginePolicy, in mainwindow_policy.cpp; reached through EngineHost::policy().
     void geoAssetMissingCategory(const QString &contextName, const QString &needed, const QString &whichFile) override;
 
-    bool confirmGeoAssetDownload(const QString &contextName) override;
+    void confirmGeoAssetDownload(const QString &contextName, std::function<void(bool download)> answered) override;
 
     void geoAssetDownloadFinished(const QString &error) override;
 
@@ -590,15 +620,15 @@ private:
 
     void strictRouteUnavailable(const QString &error) override;
 
-    bool offerCoreReset(const QString &error) override;
+    void offerCoreReset(const QString &error, std::function<void(bool reset)> answered) override;
 
-    bool offerLeftoverTunAdapterRetry(const QString &error) override;
+    void offerLeftoverTunAdapterRetry(const QString &error, std::function<void(bool retry)> answered) override;
 
     void stopFailed(const QString &error) override;
 
     Engine::SlowOperation slowOperation(Engine::SlowOperationKind kind, int delayMs) override;
 
-    bool requestCorePrivileges() override;
+    bool requestCorePrivileges(bool confirmed) override;
 
     void systemProxyNeedsMixedInbound() override;
 
@@ -608,6 +638,9 @@ private:
 
     void vpnCredentialsRejected(int profileId, const VpnAuthChallenge &challenge,
                                 const std::function<void(const QString &username, const QString &password)> &retryWith) override;
+
+    void offerVpnSignInRestart(const QString &endpointName, const QString &error,
+                               std::function<void(bool restart)> answered) override;
 
     void vpnChallengesCleared() override;
 
@@ -620,7 +653,7 @@ private:
     void exitProgram(ExitReason reason, bool unattended) override;
 
     // TestObserver, in mainwindow_view.cpp; synchronous, so a panel seed never lands after the next session's clear.
-    void testPanelSeeded(Engine::TestKind kind, int totalProfiles) override;
+    void testPanelSeeded(Engine::TestKind kind, int totalProfiles, const QList<int> &profileIds) override;
 
     void testProgressed() override;
 

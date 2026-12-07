@@ -12,6 +12,21 @@
 #include "include/ui/widget/TrayOtpCodes.hpp"
 #include "include/ui/widget/TrayProfileSelector.hpp"
 
+#ifdef Q_OS_MACOS
+#include "include/sys/macos/MacOS.h"
+#endif
+
+namespace {
+    void applyNativeWindowTitle(QWidget *window) {
+#ifdef Q_OS_MACOS
+        // Hidden rather than cleared, so the title still names the window in the Dock, Mission Control and VoiceOver.
+        Mac_HideWindowTitle(window->winId());
+#else
+        Q_UNUSED(window)
+#endif
+    }
+}
+
 void MainWindow::trayClickEvent() {
     constexpr qint64 recentlyActiveMs = 350;
     const bool wasRecentlyActive = isActiveWindow() ||
@@ -90,6 +105,7 @@ void MainWindow::changeEvent(QEvent *event) {
 
 void MainWindow::showEvent(QShowEvent *event) {
     QMainWindow::showEvent(event);
+    applyNativeWindowTitle(this);
     syncConnectionViewState();
     scheduleProxyListRefresh();
 }
@@ -210,11 +226,14 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event) {
         if (resize->size().width() != resize->oldSize().width()) refresh_proxy_list_column_size();
     }
     // QMenu triggers an action on a right-button release too, which would switch to the profile instead of editing it.
-    if ((type == QEvent::MouseButtonPress || type == QEvent::MouseButtonRelease) && obj == ui->menuRouting_Menu
+    auto *routeMenu = qobject_cast<QMenu *>(obj);
+    if ((type == QEvent::MouseButtonPress || type == QEvent::MouseButtonRelease) && routeMenu != nullptr
+        && (routeMenu == ui->menuRouting_Menu || routeMenu->parent() == ui->menuRouting_Menu)
         && static_cast<QMouseEvent *>(event)->button() == Qt::RightButton) {
-        const QAction *action = ui->menuRouting_Menu->actionAt(static_cast<QMouseEvent *>(event)->position().toPoint());
+        const QAction *action = routeMenu->actionAt(static_cast<QMouseEvent *>(event)->position().toPoint());
         if (const QVariant routeId = action != nullptr ? action->property("routeProfileId") : QVariant(); routeId.isValid()) {
             if (type == QEvent::MouseButtonRelease) {
+                routeMenu->close();
                 ui->menuRouting_Menu->close();
                 QTimer::singleShot(0, this, [this, id = routeId.toInt()] { openRouteProfileEditor(id); });
             }
