@@ -16,7 +16,7 @@ on:
 
 env:
   TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
-  GO_VERSION: "1.27.4"
+  GO_VERSION: "1.27.5"
   PROTOC_VERSION: "36.2"
 
 jobs:
@@ -240,8 +240,8 @@ jobs:
       - name: Download Qt and OpenSSL
         shell: bash
         run: |
-          curl -L -o qt.7z https://github.com/throneproj/buildqt/releases/download/Qt_6.12.1/Qt_6.12.1_x64.7z
-          curl -L -o openssl.7z https://github.com/throneproj/env_windows_legacy/releases/download/latest/openssl_x64.7z
+          curl -fL -o qt.7z https://github.com/throneproj/buildqt/releases/download/Qt_6.12.1/Qt_6.12.1_x64.7z
+          curl -fL -o openssl.7z https://github.com/throneproj/env_windows_legacy/releases/download/latest/openssl_x64.7z
       - name: Generate MakeFile and Build
         shell: bash
         env:

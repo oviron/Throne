@@ -66,10 +66,12 @@ namespace Configs
 
         bool IsEndpoint() override
         {
-            // Only raw sing-box outbound JSON can describe an endpoint.
+            // Only raw sing-box outbound JSON can describe an endpoint: the types the core registers only as endpoints.
             if (type != CustomOutbound) return false;
-            const auto t = QString2QJsonObject(config)["type"].toString();
-            return t == "wireguard" || t == "tailscale" || t == "masque";
+            static const QStringList endpointTypes = {"wireguard", "tailscale", "masque", "masque-client", "masque-server",
+                                                      "openvpn-client", "openvpn-server", "openconnect",
+                                                      "ikev2-client", "ikev2-server"};
+            return endpointTypes.contains(QString2QJsonObject(config)["type"].toString());
         }
 
         bool IsXray() override { return type == CustomXrayOutbound; }
@@ -115,7 +117,9 @@ namespace Configs
         {
             if (type == CustomXrayOutbound) {
                 // Domain resolution is wired on at instance creation (ThroneWiring), not as sockopt.domainStrategy.
-                return {QString2QJsonObject(config), ""};
+                auto outbound = QString2QJsonObject(config);
+                UpgradeXrayOutbound(outbound);
+                return {outbound, ""};
             }
             return {};
         }

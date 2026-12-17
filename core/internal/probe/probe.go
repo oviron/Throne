@@ -11,6 +11,7 @@ import (
 
 	"github.com/Mahdi-zarei/speedtest-go/speedtest"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/protocol/masque"
 	"github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 )
@@ -121,6 +122,7 @@ func normalizeConcurrency(maxConcurrency int) int {
 // One result per tag, in the order given. Cancelling ctx aborts tags not yet started.
 func runBatch[T any](ctx context.Context, i Box, outboundTags []string, maxConcurrency int, probe batchProbe[T]) []*T {
 	outbounds := service.FromContext[adapter.OutboundManager](i.Context())
+	xrayFailures := service.FromContext[XrayFailures](i.Context())
 	resMap := make(map[string]*T, len(outboundTags))
 	var resAccess sync.Mutex
 	limiter := make(chan struct{}, normalizeConcurrency(maxConcurrency))
@@ -150,9 +152,13 @@ func runBatch[T any](ctx context.Context, i Box, outboundTags []string, maxConcu
 			defer func() { <-limiter }()
 
 			outbound, found := outbounds.Outbound(t)
+			err := xrayFailures[t]
 			if !found {
 				// A tag can vanish between building the box and probing it; a panic here is out of reach of the dispatcher's recover.
-				res := probe.fail(t, fmt.Errorf("no outbound with tag %s found", t))
+				err = fmt.Errorf("no outbound with tag %s found", t)
+			}
+			if err != nil {
+				res := probe.fail(t, err)
 				store(t, res)
 				probe.publish(res)
 				return
@@ -295,11 +301,14 @@ func tunnelEndpoints(i Box, tag string) []adapter.Endpoint {
 type tunnelHandshake struct {
 	updated  func() <-chan struct{}
 	snapshot func() (state string, failure string)
+	wait     func(ctx context.Context) error
 }
 
-// OpenVPN and OpenConnect refuse dials until their handshake completes; other tunnels hold them instead.
+// OpenVPN, OpenConnect, IKEv2 and MASQUE IP refuse dials until their handshake completes; other tunnels hold them instead.
 func handshakeOf(endpoint adapter.Endpoint) *tunnelHandshake {
 	switch typed := endpoint.(type) {
+	case *masque.ClientEndpoint:
+		return &tunnelHandshake{wait: typed.WaitReady}
 	case adapter.OpenVPNEndpoint:
 		return &tunnelHandshake{
 			updated: typed.StatusUpdated,
@@ -316,12 +325,30 @@ func handshakeOf(endpoint adapter.Endpoint) *tunnelHandshake {
 				return status.State, status.Error
 			},
 		}
+	case adapter.IKEv2Endpoint:
+		return &tunnelHandshake{
+			updated: typed.StatusUpdated,
+			snapshot: func() (string, string) {
+				status := typed.IKEv2Status()
+				// IKEv2 keeps retrying through failed attempts; the last one explains a timeout.
+				if status.Error == "" {
+					return status.State, status.LastError
+				}
+				return status.State, status.Error
+			},
+		}
 	}
 	return nil
 }
 
-// Both protocols spell their states the same way.
+// All three protocols spell their states the same way.
 func (h *tunnelHandshake) await(ctx context.Context) error {
+	if h.wait != nil {
+		if err := h.wait(ctx); err != nil {
+			return fmt.Errorf("handshake: %w", err)
+		}
+		return nil
+	}
 	for {
 		// Subscribed before the snapshot, so a change in between still wakes us.
 		updated := h.updated()
@@ -337,6 +364,9 @@ func (h *tunnelHandshake) await(ctx context.Context) error {
 		select {
 		case <-updated:
 		case <-ctx.Done():
+			if failure != "" {
+				return fmt.Errorf("handshake: %w: %s", ctx.Err(), failure)
+			}
 			return fmt.Errorf("handshake: %w", ctx.Err())
 		}
 	}

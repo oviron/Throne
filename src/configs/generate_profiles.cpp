@@ -16,7 +16,6 @@
 #include <QThreadPool>
 
 
-#include "include/database/GroupsRepo.h"
 #include "include/database/IpListsRepo.h"
 #include "include/database/ProfilesRepo.h"
 #include "include/database/RoutesRepo.h"
@@ -77,7 +76,7 @@ namespace Configs {
             }
             std::shared_ptr<Profile> clone;
             if (generateServerlessReason(ent) == GenerateServerless::None) {
-                const auto source = EffectiveEndpointSource(*ent);
+                const auto &source = ent->endpoint;
                 const auto resolution = ResolveEndpointSource(source);
                 if (!resolution.address.isEmpty()) {
                     clone = CloneProfileWithServer(ent, resolution.address, resolution.port);
@@ -321,7 +320,12 @@ namespace Configs {
             }
             if (out->HasTransport()) {
                 auto transport = out->GetTransport();
-                if (transport != nullptr && transport->host.isEmpty() &&
+                const auto tls = out->HasTLS() ? out->GetTLS() : nullptr;
+                const bool reality = tls != nullptr && (tls->reality->enabled || !tls->reality->public_key.isEmpty());
+                // Xray's host > SNI > address: Build sends a non-REALITY SNI as the ws Host, and the core's httpupgrade falls back to the SNI.
+                const bool sniHost = transport != nullptr && tls != nullptr && tls->enabled && !tls->server_name.isEmpty() &&
+                                     (transport->type == "httpupgrade" || (transport->type == "ws" && !reality));
+                if (transport != nullptr && transport->host.isEmpty() && !sniHost &&
                     (transport->type == "ws" || transport->type == "httpupgrade" || transport->type == "http"))
                     transport->host = original;
             }
@@ -330,14 +334,28 @@ namespace Configs {
                     if (stream->security == "tls" && stream->TLS->serverName.isEmpty()) stream->TLS->serverName = original;
                     if (stream->security == "reality" && stream->reality->serverName.isEmpty())
                         stream->reality->serverName = original;
-                    if (stream->network == "ws" && stream->ws->host.isEmpty()) stream->ws->host = original;
-                    if (stream->network == "httpupgrade" && stream->httpupgrade->host.isEmpty())
+                    // Xray's Host falls back to the SNI (for XHTTP the REALITY one too), set by now, before the address.
+                    const bool xrayTls = stream->security == "tls";
+                    if (!xrayTls && stream->network == "ws" && stream->ws->host.isEmpty()) stream->ws->host = original;
+                    if (!xrayTls && stream->network == "httpupgrade" && stream->httpupgrade->host.isEmpty())
                         stream->httpupgrade->host = original;
-                    if (stream->network == "xhttp" && stream->xhttp->host.isEmpty()) stream->xhttp->host = original;
+                    if (!xrayTls && stream->security != "reality" && stream->network == "xhttp" && stream->xhttp->host.isEmpty())
+                        stream->xhttp->host = original;
                 }
             }
             if (auto *ocon = clone->OpenConnect(); ocon != nullptr && ocon->tls->server_name.isEmpty())
                 ocon->tls->server_name = original;
+            // Without a remote ID the core checks the server certificate against the address it dials; a PSK has no certificate.
+            if (auto *ike = clone->IKEv2(); ike != nullptr && ike->remote_id.isEmpty() && ike->auth != kIKEv2AuthPsk)
+                ike->remote_id = original;
+            // The core sends the dialed address as :authority unless a Host header names another.
+            if (auto *mc = clone->MasqueClient(); mc != nullptr) {
+                bool host = false;
+                for (qsizetype i = 0; i + 1 < mc->headers.size(); i += 2)
+                    host = host || mc->headers[i].compare(QLatin1String("host"), Qt::CaseInsensitive) == 0;
+                const int originalPort = base->outbound->server_port;
+                if (!host) mc->headers << QStringLiteral("Host") << (originalPort > 0 && originalPort != 443 ? QStringLiteral("%1:%2").arg(original).arg(originalPort) : original);
+            }
         }
 
         if (port > 0) {
@@ -346,7 +364,10 @@ namespace Configs {
                 hy->hop_interval.clear();
                 hy->hop_interval_max.clear();
             }
-            if (auto *mi = clone->Mieru(); mi != nullptr) mi->server_ports.clear();
+            if (auto *mi = clone->Mieru(); mi != nullptr) {
+                mi->server_ports.clear();
+                mi->port_bindings.clear();
+            }
         }
 
         QString host = address.trimmed();
@@ -364,8 +385,6 @@ namespace Configs {
 
     EndpointResolution ResolveEndpointSource(const EndpointSource &source)
     {
-        if (source.mode == EndpointSource::Mode::Address)
-            return {source.address.trimmed(), 0, QObject::tr("the group's fixed address"), {}};
         if (source.mode != EndpointSource::Mode::IpList) return {};
 
         auto *cache = generateEndpointCache;
@@ -385,13 +404,6 @@ namespace Configs {
         }
         if (cache != nullptr) cache->lists.insert(source.ipListId, res);
         return res;
-    }
-
-    EndpointSource EffectiveEndpointSource(const Profile &profile)
-    {
-        if (profile.endpoint.mode != EndpointSource::Mode::Inherit) return profile.endpoint;
-        const auto group = dataManager->groupsRepo->GetGroup(profile.gid);
-        return group != nullptr ? group->endpoint : EndpointSource{};
     }
 
     QString EndpointOverrideBlocker(const std::shared_ptr<Profile> &profile)
@@ -418,8 +430,7 @@ namespace Configs {
         EndpointResolution generateDisplayEndpoint(const std::shared_ptr<Profile> &profile)
         {
             if (generateServerlessReason(profile) != GenerateServerless::None) return {};
-            const auto source = EffectiveEndpointSource(*profile);
-            if (source.mode == EndpointSource::Mode::Address) return {source.address.trimmed()};
+            const auto &source = profile->endpoint;
             if (source.mode != EndpointSource::Mode::IpList) return {};
             {
                 QMutexLocker locker(&generateDisplayListsMutex);

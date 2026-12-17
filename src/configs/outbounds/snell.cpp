@@ -11,10 +11,10 @@
 
 namespace Configs {
     namespace {
-        // The core registers a v4 and a v6 client only; no outbound exists for v1-v3 / v5.
+        // The core registers a v4 and a v6 client only; v1-v3 have no outbound.
         bool supportedVersion(int version) {
-            if (version == 4 || version == 6) return true;
-            ParseDiag::Error("version", QCoreApplication::translate("Validation", "Only Snell versions 4 and 6 are supported."), QString::number(version));
+            if (version >= 4 && version <= 6) return true;
+            ParseDiag::Error("version", QCoreApplication::translate("Validation", "Only Snell versions 4, 5 and 6 are supported."), QString::number(version));
             return false;
         }
 
@@ -46,6 +46,11 @@ namespace Configs {
             if (bytes <= 255) return {};
             return QCoreApplication::translate("Validation", "Must be at most 255 bytes; this one is %1 bytes.").arg(bytes);
         }
+
+        QString SnellModeWarning(const QString &mode) {
+            if (mode != "unsafe-raw") return {};
+            return QCoreApplication::translate("Validation", "unsafe-raw does not encrypt traffic; anyone on the path can read or change it.");
+        }
     }
 
     bool snell::ParseFromLink(const QString& link)
@@ -58,18 +63,18 @@ namespace Configs {
         psk = url.userName();
         if (psk.isEmpty() && query.hasQueryItem("psk")) psk = query.queryItemValue("psk", QUrl::FullyDecoded);
 
-        if (query.hasQueryItem("version")) version = query.queryItemValue("version").toInt();
+        if (query.hasQueryItem("version")) version = query.queryItemValue("version", QUrl::FullyDecoded).toInt();
         if (!supportedVersion(version)) return false;
 
         if (query.hasQueryItem("userkey")) userkey = query.queryItemValue("userkey", QUrl::FullyDecoded);
         if (query.hasQueryItem("reuse")) {
-            const auto raw = query.queryItemValue("reuse");
+            const auto raw = query.queryItemValue("reuse", QUrl::FullyDecoded);
             reuse = raw.isEmpty() || (raw != "0" && raw.compare("false", Qt::CaseInsensitive) != 0);
         }
-        if (query.hasQueryItem("network")) network = snellImportNetwork(query.queryItemValue("network"));
-        if (query.hasQueryItem("obfs")) obfs_mode = snellImportObfsMode(query.queryItemValue("obfs"));
+        if (query.hasQueryItem("network")) network = snellImportNetwork(query.queryItemValue("network", QUrl::FullyDecoded));
+        if (query.hasQueryItem("obfs")) obfs_mode = snellImportObfsMode(query.queryItemValue("obfs", QUrl::FullyDecoded));
         if (query.hasQueryItem("obfs-host")) obfs_host = query.queryItemValue("obfs-host", QUrl::FullyDecoded).trimmed();
-        if (query.hasQueryItem("mode")) mode = query.queryItemValue("mode").trimmed();
+        if (query.hasQueryItem("mode")) mode = query.queryItemValue("mode", QUrl::FullyDecoded).trimmed();
 
         return true;
     }
@@ -115,6 +120,13 @@ namespace Configs {
         obfs_mode = snellImportObfsMode(QString::fromStdString(object.obfs_opts.mode));
         if (!supportedObfsMode(obfs_mode)) return false;
         obfs_host = QString::fromStdString(object.obfs_opts.host);
+        // mihomo refuses a mode on other versions rather than ignoring it.
+        mode = QString::fromStdString(object.mode).trimmed();
+        if (!mode.isEmpty() && version != 6) {
+            ParseDiag::Error("mode", QCoreApplication::translate("Validation", "The mode is used only by Snell v6; set the version to 6 or remove the mode."), mode);
+            return false;
+        }
+        reuse = object.reuse;
         if (!object.udp) network = "tcp";
         return true;
     }
@@ -127,17 +139,17 @@ namespace Configs {
         url.setUserName(psk);
         url.setHost(server);
         url.setPort(server_port);
-        if (!name.isEmpty()) url.setFragment(name);
+        if (!name.isEmpty()) url.setFragment(name, QUrl::DecodedMode);
 
         query.addQueryItem("version", Int2String(version));
-        if (!userkey.isEmpty()) query.addQueryItem("userkey", userkey);
+        if (!userkey.isEmpty()) query.addQueryItem("userkey", queryText(userkey));
         if (reuse) query.addQueryItem("reuse", "1");
-        if (!network.isEmpty()) query.addQueryItem("network", network);
+        if (!network.isEmpty()) query.addQueryItem("network", queryText(network));
         if (version == 6) {
-            if (!mode.isEmpty()) query.addQueryItem("mode", mode);
+            if (!mode.isEmpty()) query.addQueryItem("mode", queryText(mode));
         } else {
-            if (!obfs_mode.isEmpty()) query.addQueryItem("obfs", obfs_mode);
-            if (!obfs_host.isEmpty()) query.addQueryItem("obfs-host", obfs_host);
+            if (!obfs_mode.isEmpty()) query.addQueryItem("obfs", queryText(obfs_mode));
+            if (!obfs_host.isEmpty()) query.addQueryItem("obfs-host", queryText(obfs_host));
         }
 
         mergeUrlQuery(query, outbound::ExportToLink());
@@ -173,7 +185,7 @@ namespace Configs {
         const auto base = outbound::Build();
         if (!base.error.isEmpty()) return {{}, base.error};
         mergeJsonObjects(object, base.object);
-        object["version"] = version;
+        object["version"] = version == 5 ? 4 : version;
         if (!psk.isEmpty()) object["psk"] = psk;
         if (!userkey.isEmpty()) object["userkey"] = userkey;
         if (reuse) object["reuse"] = true;
@@ -216,6 +228,7 @@ namespace Configs {
 
     SecurityInfo snell::GetSecurity()
     {
+        if (version == 6 && mode == "unsafe-raw") return {QObject::tr("Raw"), {}, SecurityLevel::None};
         return {QObject::tr("Encrypted"), {}, SecurityLevel::Secure};
     }
 }

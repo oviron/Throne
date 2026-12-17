@@ -233,13 +233,9 @@ namespace Configs
             if (protocol.isEmpty() || isXrayInfra(protocol)) return {};
             QJsonObject id;
             id["protocol"] = protocol;
-            const auto settings = o["settings"].toObject();
-            QJsonObject peer;
-            if (settings.contains("vnext")) peer = settings["vnext"].toArray().first().toObject();
-            else if (settings.contains("servers")) peer = settings["servers"].toArray().first().toObject();
-            if (!peer.isEmpty()) {
-                id["server"] = peer["address"];
-                id["server_port"] = peer["port"];
+            if (const auto peer = xrayOutboundPeer(o); !peer.isEmpty()) {
+                id.insert("server", xrayAgreed(peer, "address"));
+                id.insert("server_port", xrayAgreed(peer, "port"));
             }
             const auto stream = o["streamSettings"].toObject();
             QJsonObject sid;
@@ -366,6 +362,9 @@ namespace Configs
                 }
                 strip("taildrop_directory",
                       QCoreApplication::translate("Validation", "Removed the Taildrop folder from the imported configuration: devices on that tailnet could place files there. Received files now go to the default folder."),
+                      true);
+                strip("state_directory",
+                      QCoreApplication::translate("Validation", "Removed the Tailscale state folder from the imported configuration: it could reuse the Tailscale device of another profile. The default state folder is used instead."),
                       true);
             }
             return removed;
@@ -569,9 +568,14 @@ namespace Configs
 
         bool stripXrayExposure(QJsonObject& root, Validation::Issues& issues)
         {
-            bool removed = stripNamed(root, "inbounds", {},
-                                      QCoreApplication::translate("Validation", "Removed the inbounds from the imported configuration: Throne adds its own local inbound, and these could let other devices connect through this computer."),
-                                      false, issues);
+            bool removed = false;
+            // The client listener stays: the bridge takes its place at run time and it never opens.
+            if (KeepXrayClientListener(root)) {
+                issues << Validation::Issue{Validation::Severity::Warning, QStringLiteral("inbounds"),
+                                            QCoreApplication::translate("Validation", "Removed the inbounds from the imported configuration: Throne adds its own local inbound, and these could let other devices connect through this computer."),
+                                            QString()};
+                removed = true;
+            }
             removed |= stripNamed(root, "api", {}, opensPortMessage(), false, issues);
             removed |= stripNamed(root, "metrics", {}, opensPortMessage(), false, issues);
             removed |= stripNamed(root, "reverse", {}, xrayReverseMessage(), false, issues);

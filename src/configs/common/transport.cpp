@@ -5,19 +5,52 @@
 #include <QJsonArray>
 #include <include/global/Utils.hpp>
 
+#include <algorithm>
+#include <optional>
+
 #include "include/configs/common/utils.h"
 #include "include/configs/ParseDiagnostics.h"
 
 namespace Configs {
+    namespace {
+        // Xray takes the length from the first ed item and sends the path without any ed item; an empty one stays.
+        bool takePathEarlyData(QString& path, int& maxEarlyData, QString& headerName)
+        {
+            const auto mark = path.indexOf('?');
+            if (mark < 0) return false;
+            QStringList kept;
+            std::optional<QString> value;
+            for (const auto& item : path.mid(mark + 1).split('&', Qt::SkipEmptyParts)) {
+                if (QUrl::fromPercentEncoding(item.section('=', 0, 0).toUtf8()) != QLatin1String("ed")) {
+                    kept << item;
+                } else if (!value) {
+                    value = QUrl::fromPercentEncoding(item.section('=', 1).toUtf8());
+                }
+            }
+            if (!value || value->isEmpty()) return false;
+            path = kept.isEmpty() ? path.left(mark) : path.left(mark + 1) + kept.join('&');
+            bool ok = false;
+            const int length = value->toInt(&ok);
+            maxEarlyData = ok && length > 0 ? length : 0;
+            if (maxEarlyData > 0) headerName = QStringLiteral("Sec-WebSocket-Protocol");
+            return true;
+        }
+    }
+
+    void Transport::TakeWsEarlyData()
+    {
+        if (type == "ws" || type == "httpupgrade") takePathEarlyData(path, max_early_data, early_data_header_name);
+    }
+
     bool Transport::ParseFromLink(const QString& link)
     {
         auto url = QUrl(link);
         if (!url.isValid()) return false;
         auto query = QUrlQuery(url.query());
 
-        const auto linkType = SingBoxTransportType(query.queryItemValue("type"));
+        const auto linkType = SingBoxTransportType(query.queryItemValue("type", QUrl::FullyDecoded));
         const bool rawHttp = (linkType.isEmpty() || linkType == "tcp" || linkType == "raw")
-                             && query.queryItemValue("headerType") == "http";
+                             && query.queryItemValue("headerType", QUrl::FullyDecoded) == "http";
         if (query.hasQueryItem("type")) type = linkType == "raw" ? QStringLiteral("tcp") : linkType;
         if (rawHttp || type == "h2") {
             type = "http";
@@ -28,7 +61,7 @@ namespace Configs {
         // the raw header's server accepts any of its comma-listed paths, while sing-box sends exactly one
         if (rawHttp) path = path.section(',', 0, 0, QString::SectionSkipEmpty).trimmed();
         if (query.hasQueryItem("method")) {
-            if (const auto value = query.queryItemValue("method").trimmed(); AcceptOptional("method", Validation::HttpToken(value), value)) method = value;
+            if (const auto value = query.queryItemValue("method", QUrl::FullyDecoded).trimmed(); AcceptOptional("method", Validation::HttpToken(value), value)) method = value;
         }
         if (const auto raw = query.queryItemValue("headers", QUrl::FullyDecoded); !raw.isEmpty()) {
             headers = raw.split('|');
@@ -39,11 +72,17 @@ namespace Configs {
         }
         for (const auto& [key, target] : {std::pair{QStringLiteral("idle_timeout"), &idle_timeout}, std::pair{QStringLiteral("ping_timeout"), &ping_timeout}}) {
             if (!query.hasQueryItem(key)) continue;
-            if (const auto value = query.queryItemValue(key).trimmed(); AcceptOptional(key, Validation::Duration(value), value)) *target = value;
+            if (const auto value = query.queryItemValue(key, QUrl::FullyDecoded).trimmed(); AcceptOptional(key, Validation::Duration(value), value)) *target = value;
         }
         ReadQueryInt(query, "max_early_data", max_early_data);
-        if (query.hasQueryItem("early_data_header_name")) early_data_header_name = query.queryItemValue("early_data_header_name");
+        if (query.hasQueryItem("early_data_header_name")) early_data_header_name = query.queryItemValue("early_data_header_name", QUrl::FullyDecoded);
         if (query.hasQueryItem("serviceName")) service_name = query.queryItemValue("serviceName", QUrl::FullyDecoded);
+        if (query.hasQueryItem("permit_without_stream")) {
+            const auto value = query.queryItemValue("permit_without_stream", QUrl::FullyDecoded).trimmed();
+            permit_without_stream = value == "true" || value == "1";
+        }
+        TakeWsEarlyData();
+        if (type == "grpc") ReportGrpcCustomPath(service_name, "serviceName");
         return true;
     }
     bool Transport::ParseFromJson(const QJsonObject& object)
@@ -87,6 +126,8 @@ namespace Configs {
         if (object.contains("max_early_data")) max_early_data = object["max_early_data"].toInt();
         if (object.contains("early_data_header_name")) early_data_header_name = object["early_data_header_name"].toString();
         if (object.contains("service_name")) service_name = object["service_name"].toString();
+        if (object.contains("permit_without_stream")) permit_without_stream = object["permit_without_stream"].toBool();
+        TakeWsEarlyData();
         return true;
     }
     bool Transport::ParseFromClash(const clash::Proxies& object)
@@ -116,11 +157,14 @@ namespace Configs {
                 host = QString::fromStdString(object.servername);
             }
             path = QString::fromStdString(object.ws_opts.path);
+            TakeWsEarlyData();
             return true;
         }
-        if (!object.grpc_opts.grpc_service_name.empty()) {
+        if (!object.grpc_opts.grpc_service_name.empty() || object.network == "grpc") {
             type = "grpc";
-            service_name = QString::fromStdString(object.grpc_opts.grpc_service_name);
+            // mihomo dials /GunService/Tun without a name, sing-box would dial //Tun.
+            service_name = object.grpc_opts.grpc_service_name.empty() ? QStringLiteral("GunService") : QString::fromStdString(object.grpc_opts.grpc_service_name);
+            ReportGrpcCustomPath(service_name, "grpc-opts.grpc-service-name");
             return true;
         }
         if (!object.h2_opts.path.empty() || object.network == "h2") {
@@ -131,7 +175,7 @@ namespace Configs {
             path = QString::fromStdString(object.h2_opts.path);
             return true;
         }
-        if (!object.http_opts.method.empty()) {
+        if (!object.http_opts.method.empty() || object.network == "http") {
             type = "http";
             if (object.http_opts.headers.contains("Host") && !object.http_opts.headers.at("Host").empty()) {
                 host = QString::fromStdString(object.http_opts.headers.at("Host")[0]);
@@ -139,8 +183,12 @@ namespace Configs {
             if (!object.http_opts.path.empty()) {
                 path = QString::fromStdString(object.http_opts.path[0]);
             }
-            method = QString::fromStdString(object.http_opts.method);
+            // mihomo sends GET without a method, sing-box would send PUT.
+            method = object.http_opts.method.empty() ? QStringLiteral("GET") : QString::fromStdString(object.http_opts.method);
             return true;
+        }
+        if (!object.network.empty() && object.network != "tcp") {
+            ParseDiag::Warn("network", QCoreApplication::translate("Validation", "Unknown network, so no transport is used. Use tcp, ws, http, h2 or grpc."), QString::fromStdString(object.network));
         }
         return false;
     }
@@ -159,15 +207,15 @@ namespace Configs {
         } else {
             query.addQueryItem("type", type);
         }
-        if (!host.isEmpty()) query.addQueryItem("host", host);
-        if (!path.isEmpty()) query.addQueryItem("path", path);
-        if (!method.isEmpty()) query.addQueryItem("method", method);
-        if (!headers.isEmpty()) query.addQueryItem("headers", headers.join("|"));
-        if (!idle_timeout.isEmpty()) query.addQueryItem("idle_timeout", idle_timeout);
-        if (!ping_timeout.isEmpty()) query.addQueryItem("ping_timeout", ping_timeout);
+        if (!host.isEmpty()) query.addQueryItem("host", queryText(host));
+        if (!path.isEmpty()) query.addQueryItem("path", queryText(path));
+        if (!method.isEmpty()) query.addQueryItem("method", queryText(method));
+        if (!headers.isEmpty()) query.addQueryItem("headers", queryText(headers.join("|")));
+        if (!idle_timeout.isEmpty()) query.addQueryItem("idle_timeout", queryText(idle_timeout));
+        if (!ping_timeout.isEmpty()) query.addQueryItem("ping_timeout", queryText(ping_timeout));
         if (max_early_data > 0) query.addQueryItem("max_early_data", QString::number(max_early_data));
-        if (!early_data_header_name.isEmpty()) query.addQueryItem("early_data_header_name", early_data_header_name);
-        if (!service_name.isEmpty()) query.addQueryItem("serviceName", service_name);
+        if (!early_data_header_name.isEmpty()) query.addQueryItem("early_data_header_name", queryText(early_data_header_name));
+        if (!service_name.isEmpty()) query.addQueryItem("serviceName", queryText(service_name));
         return query.toString(QUrl::FullyEncoded);
     }
     QJsonObject Transport::ExportToJson()
@@ -175,16 +223,14 @@ namespace Configs {
         QJsonObject object;
         if (type.isEmpty() || type == "tcp") return object;
         if (!type.isEmpty()) object["type"] = type;
-        if (path.contains("?ed=")) {
-            auto spl = path.split("?ed=");
-            object["path"] = spl[0];
-            object["max_early_data"] = spl[1].toInt();
-            object["early_data_header_name"] = "Sec-WebSocket-Protocol";
-        } else {
-            if (!path.isEmpty()) object["path"] = path;
-            if (max_early_data > 0) object["max_early_data"] = max_early_data;
-            if (!early_data_header_name.isEmpty()) object["early_data_header_name"] = early_data_header_name;
-        }
+        // A path typed in the editor may still carry the ed item.
+        auto exportPath = path;
+        auto earlyData = max_early_data;
+        auto earlyDataHeader = early_data_header_name;
+        if (type == "ws" || type == "httpupgrade") takePathEarlyData(exportPath, earlyData, earlyDataHeader);
+        if (!exportPath.isEmpty()) object["path"] = exportPath;
+        if (earlyData > 0) object["max_early_data"] = earlyData;
+        if (!earlyDataHeader.isEmpty()) object["early_data_header_name"] = earlyDataHeader;
         if (!method.isEmpty()) object["method"] = method;
         if (!headers.isEmpty()) {
             object["headers"] = qStringListToJsonObject(headers);
@@ -200,6 +246,7 @@ namespace Configs {
         if (!idle_timeout.isEmpty()) object["idle_timeout"] = idle_timeout;
         if (!ping_timeout.isEmpty()) object["ping_timeout"] = ping_timeout;
         if (!service_name.isEmpty()) object["service_name"] = service_name;
+        if (permit_without_stream) object["permit_without_stream"] = true;
         return object;
     }
     QJsonObject Transport::ExportIdentity()
@@ -265,6 +312,41 @@ namespace Configs {
     {
         if (transportType == "quic" && !tls.contains("reality")) tls.remove("utls");
         return tls;
+    }
+
+    QJsonObject TransportForTls(QJsonObject transport, const QJsonObject& tls)
+    {
+        // REALITY's server name is the camouflage target, which Xray never sends as the Host.
+        const auto serverName = tls.value("server_name").toString();
+        if (transport.value("type").toString() != "ws" || !tls.value("enabled").toBool() || tls.contains("reality") || serverName.isEmpty()) return transport;
+        auto headers = transport.value("headers").toObject();
+        for (auto it = headers.constBegin(); it != headers.constEnd(); ++it) {
+            if (it.key().compare(QLatin1String("Host"), Qt::CaseInsensitive) == 0) return transport;
+        }
+        headers["Host"] = serverName;
+        transport["headers"] = headers;
+        return transport;
+    }
+
+    void ReportGrpcCustomPath(const QString& serviceName, const QString& field)
+    {
+        if (!serviceName.startsWith('/')) return;
+        ParseDiag::Warn(field, QCoreApplication::translate("Validation", "sing-box cannot dial a custom gRPC path (a service name starting with /), so the connection will fail."), serviceName);
+    }
+
+    QString ImportOutboundNetwork(const QJsonValue& value)
+    {
+        QStringList items;
+        if (value.isArray()) {
+            for (const auto& item : value.toArray()) items << item.toString();
+        } else {
+            items << value.toString();
+        }
+        items = Validation::Items(items.join(',').toLower(), Validation::Split::Comma);
+        if (std::all_of(items.cbegin(), items.cend(), [](const QString& item) { return item == "tcp" || item == "udp"; }))
+            return items.contains("tcp") && items.contains("udp") ? QString() : items.value(0);
+        ParseDiag::Warn("network", QCoreApplication::translate("Validation", "Unknown network, so both TCP and UDP are used. Use tcp or udp."), items.join(','));
+        return {};
     }
 
     void Transport::Validate(Validation::Issues& issues, bool tls, bool utls, bool reality)

@@ -78,6 +78,33 @@ namespace Configs {
             }
         }
 
+        // A .srs/.json URL downloads as is under its hashed tag, a built-in name through the mirror. An unknown name fails
+        // here instead of at core start, unless the profile is raw: its structured rules are stale copies.
+        void collectRuleSets(BuildContext &ctx, const RouteProfile &route) {
+            auto &sets = ctx.prerequisites.routing.ruleSets;
+            for (qsizetype index = 0; index < route.Rules.size(); index++) {
+                const auto &rule = route.Rules.at(index);
+                if (rule->disabled || rule->type == endpointPreferredBy) continue;
+                for (const auto &raw : rule->rule_set) {
+                    const QString entry = raw.trimmed();
+                    if (entry.isEmpty()) continue;
+                    const QString tag = get_rule_set_name(entry);
+                    if (std::any_of(sets.cbegin(), sets.cend(), [&tag](const auto &set) { return set.first == tag; })) continue;
+                    if (is_rule_set_url(entry)) {
+                        sets.append({tag, entry});
+                        continue;
+                    }
+                    const QString listed = entry == QLatin1String(adblockRuleSetTag) ? QString(adblockRuleSetUrl) : rule_set_list_url(entry);
+                    if (listed.isEmpty()) {
+                        if (route.isRaw) continue;
+                        ctx.error = "Unknown rule-set \"" + entry + "\" in rule \"" + route.RuleLabel(index) + "\" of routing profile \"" + route.name + "\"";
+                        return;
+                    }
+                    sets.append({tag, get_jsdelivr_link(listed)});
+                }
+            }
+        }
+
         // The core has no bridge backend for Windows on ARM, and a failed one aborts the config.
         bool l3BridgeEnabled(const BuildContext &ctx) {
 #if defined(Q_OS_WIN) && defined(Q_PROCESSOR_ARM)
@@ -106,7 +133,7 @@ namespace Configs {
             return ids;
         }
 
-        // A selector member is wrapped in its own group's front/landing, never the selector group's.
+        // A selector member is wrapped in its own group's front/landing; the started profile's group wraps the whole selector.
         QList<int> memberGroupProxyIDs(const QList<int> &memberIDs)
         {
             QSet<int> groups;
@@ -196,6 +223,7 @@ namespace Configs {
             }
             // A verbatim raw profile takes no twins, and an unreachable bridge still starts a tun.
             ctx.l3Bridge = l3BridgeEnabled(ctx) && !(routeChain->isRaw && routeChain->preventModifications);
+            preReqs.routing.adblock = settings.adblock_enable && !(routeChain->isRaw && routeChain->preventModifications);
 
             if (auto exitRefusal = exitError(); !exitRefusal.isEmpty()) {
                 ctx.error = std::move(exitRefusal);
@@ -203,7 +231,6 @@ namespace Configs {
             }
 
             auto neededOutbounds = routeChain->get_used_outbounds();
-            auto neededRuleSets = routeChain->get_used_rule_sets();
             preReqs.routing.outboundMap[-1] = tags::proxy;
             preReqs.routing.outboundMap[-2] = tags::direct;
             preReqs.routing.outboundMap[warpBypassID] = exitWrapperOn() ? tags::warpBypass : tags::proxy;
@@ -286,11 +313,9 @@ namespace Configs {
                 }
                 const auto entHopIDs = unwrapChain(ctx.ent->id);
                 for (int hopID : entHopIDs) usedProfileIDs << hopID;
-                auto entGroupProxyIDs = ctx.ent->type == "autoselector"
-                                            ? memberGroupProxyIDs(selectorPlan(ctx, ctx.ent).build)
-                                            : groupProxyIDs(ctx.ent->gid);
-                if (const auto selectorHop = chainSelectorHop(ctx.ent); selectorHop != nullptr)
-                    entGroupProxyIDs << memberGroupProxyIDs(selectorPlan(ctx, selectorHop).build);
+                auto entGroupProxyIDs = groupProxyIDs(ctx.ent->gid);
+                if (const auto selectorEnt = ctx.ent->type == "autoselector" ? ctx.ent : chainSelectorHop(ctx.ent); selectorEnt != nullptr)
+                    entGroupProxyIDs << memberGroupProxyIDs(selectorPlan(ctx, selectorEnt).build);
                 for (int proxyID : entGroupProxyIDs) usedProfileIDs << proxyID;
                 int auxSuffix = 0;
                 for (int endpointID : routeChain->endpointProfileIDs) {
@@ -312,7 +337,7 @@ namespace Configs {
                         return;
                     }
                     if (!Protocols::Is(exitEnt->type, Protocols::VpnEndpoint)) {
-                        ctx.error = QObject::tr("%1 is listed as a routing profile endpoint, so its last hop must be an OpenVPN or OpenConnect profile").arg(endpointName);
+                        ctx.error = QObject::tr("%1 is listed as a routing profile endpoint, so its last hop must be an OpenVPN, OpenConnect or IKEv2 profile").arg(endpointName);
                         return;
                     }
                     for (int hopID : hopIDs) {
@@ -365,9 +390,8 @@ namespace Configs {
                 }
             }
 
-            for (const auto &item: *neededRuleSets) {
-                if (!preReqs.routing.neededRuleSets.contains(item)) preReqs.routing.neededRuleSets << item;
-            }
+            collectRuleSets(ctx, *routeChain);
+            if (!ctx.error.isEmpty()) return;
 
             if (ctx.dns.enable_dns_routing) {
                 auto sets = routeChain->get_direct_sites();
@@ -378,14 +402,16 @@ namespace Configs {
                 auto proxySets = routeChain->get_proxy_sites();
                 parseSelectorList(proxySets, sinkFor(preReqs.dns.proxy));
                 if (!proxySets.isEmpty()) preReqs.dns.needProxyDnsRules = true;
-            }
-            // proxyPathUsesXray already weighed a selector's member groups; its own group wraps nothing.
-            if (ctx.ent->type != "autoselector")
-            {
-                for (const auto &id : groupProxyIDs(ctx.ent->gid))
-                {
-                    if (auto pe = getProfile(id); pe != nullptr && usesXrayCore(pe)) ctx.proxyUsesXray = true;
+
+                for (const auto &entry : routeChain->get_conditional_sites()) {
+                    DNSDeps::Conditional conditional{entry.outboundID == directID ? tags::dnsDirect : tags::dnsRemote, entry.conditions, {}};
+                    parseSelectorList(entry.sites, sinkFor(conditional.selectors));
+                    preReqs.dns.conditional << conditional;
                 }
+            }
+            for (const auto &id : groupProxyIDs(ctx.ent->gid))
+            {
+                if (auto pe = getProfile(id); pe != nullptr && usesXrayCore(pe)) ctx.proxyUsesXray = true;
             }
 
             parseSelectorList(routeChain->get_direct_ips(), {

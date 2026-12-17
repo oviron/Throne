@@ -10,6 +10,7 @@
 #include <utility>
 
 #include <QApplication>
+#include <QBackingStore>
 #include <QUrlQuery>
 #include <QTcpServer>
 #include <QTimer>
@@ -146,7 +147,7 @@ QString QStringList2Command(const QStringList &list) {
 }
 
 QString GetQueryValue(const QUrlQuery &q, const QString &key, const QString &def) {
-    auto a = q.queryItemValue(key);
+    auto a = q.queryItemValue(key, QUrl::FullyDecoded);
     if (a.isEmpty()) {
         return def;
     }
@@ -376,10 +377,7 @@ QString ShortDisplayName(const QString &name, int maxGraphemes) {
 }
 
 bool IsIpAddress(const QString &str) {
-    auto address = QHostAddress(str);
-    if (address.protocol() == QAbstractSocket::IPv4Protocol || address.protocol() == QAbstractSocket::IPv6Protocol)
-        return true;
-    return false;
+    return IsIpAddressV4(str) || IsIpAddressV6(str);
 }
 
 bool IsIpAddressV4(const QString &str) {
@@ -387,7 +385,11 @@ bool IsIpAddressV4(const QString &str) {
 }
 
 bool IsIpAddressV6(const QString &str) {
-    return (QHostAddress(str).protocol() == QAbstractSocket::IPv6Protocol);
+    // A bracketed literal counts too; QHostAddress refuses the brackets.
+    auto text = QStringView(str);
+    if (text.startsWith(u'[')) text = text.mid(1);
+    if (text.endsWith(u']')) text.chop(1);
+    return (QHostAddress(text.toString()).protocol() == QAbstractSocket::IPv6Protocol);
 }
 
 QString DisplayTime(long long time, int formatType) {
@@ -521,6 +523,23 @@ void HideWindow(QWidget *w) {
     ProcessSerialNumber psn = { 0, kCurrentProcess };
     TransformProcessType(&psn, kProcessTransformToUIElementApplication);
 #endif
+    // The shrink frees nothing on macOS or Wayland, and on Wayland it costs a buffer allocation per show.
+    static const bool trimsStore = QGuiApplication::platformName() == QStringLiteral("windows") ||
+                                   QGuiApplication::platformName() == QStringLiteral("xcb");
+    if (!trimsStore) return;
+    auto *trim = w->findChild<QTimer *>(QStringLiteral("backingStoreTrim"), Qt::FindDirectChildrenOnly);
+    if (trim == nullptr) {
+        trim = new QTimer(w);
+        trim->setObjectName(QStringLiteral("backingStoreTrim"));
+        trim->setSingleShot(true);
+        trim->setInterval(30000);
+        QObject::connect(trim, &QTimer::timeout, w, [w] {
+            // A minimized window counts as visible, and its restore flushes the store without repainting it.
+            if (w->isVisible()) return;
+            if (auto *store = w->backingStore()) store->resize(QSize(1, 1));
+        });
+    }
+    trim->start();
 }
 
 QStringList LogFontFamilies(const QString &preferred) {
