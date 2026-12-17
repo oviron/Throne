@@ -2,13 +2,17 @@
 
 #include <QApplication>
 #include <QCursor>
+#include <QHelpEvent>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMimeData>
 #include <QResizeEvent>
+#include <QTabBar>
 #include <QTimer>
+#include <QToolTip>
 
 #include "include/engine/connection/ConnectionManager.h"
+#include "include/ui/utils/ProcessIcon.h"
 #include "include/ui/widget/TrayOtpCodes.hpp"
 #include "include/ui/widget/TrayProfileSelector.hpp"
 
@@ -94,6 +98,7 @@ void MainWindow::changeEvent(QEvent *event) {
     }
     if (type == QEvent::WindowStateChange) {
         syncConnectionViewState();
+        if (m_columnRefitPending) refresh_proxy_list_column_size();
     }
     if (type == QEvent::ActivationChange) {
         // Not stamped from WindowDeactivate in eventFilter(): that only reaches visible filtered children.
@@ -108,6 +113,7 @@ void MainWindow::showEvent(QShowEvent *event) {
     applyNativeWindowTitle(this);
     syncConnectionViewState();
     scheduleProxyListRefresh();
+    if (m_columnRefitPending) refresh_proxy_list_column_size();
 }
 
 void MainWindow::hideEvent(QHideEvent *event) {
@@ -119,6 +125,7 @@ void MainWindow::syncConnectionViewState() {
     const bool inView = isVisible() && !isMinimized()
         && ui->stats_widget->currentWidget() == ui->connections_tab;
     Stats::connection_lister->SetInView(inView);
+    if (!inView) ProcessIcon::DropCachedPixmaps();
 }
 
 void MainWindow::scheduleProxyListRefresh() {
@@ -220,15 +227,29 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event) {
             ui->toolButton_startstop->setFixedSize(h, h);
         }
     }
+    if (type == QEvent::Resize && obj == ui->tabWidget->tabBar()) refresh_group_list_button();
+    if (type == QEvent::ToolTip && obj == ui->tabWidget->tabBar()) {
+        auto *bar = ui->tabWidget->tabBar();
+        const auto *help = static_cast<QHelpEvent *>(event);
+        if (const int index = bar->tabAt(help->pos()); index >= 0) {
+            QToolTip::showText(help->globalPos(), groupTabToolTip(bar->tabData(index).toInt()), bar, bar->tabRect(index));
+        } else {
+            QToolTip::hideText();
+        }
+        return true;
+    }
     // The viewport, not the window: splitter moves and scrollbar toggles change its width too.
     if (type == QEvent::Resize && obj == ui->profilesTableView->viewport()) {
         const auto *resize = static_cast<QResizeEvent *>(event);
-        if (resize->size().width() != resize->oldSize().width()) refresh_proxy_list_column_size();
+        // A taller viewport shows rows no refit has measured yet.
+        if (resize->size().width() != resize->oldSize().width() || resize->size().height() > resize->oldSize().height()) {
+            refresh_proxy_list_column_size();
+        }
     }
     // QMenu triggers an action on a right-button release too, which would switch to the profile instead of editing it.
     auto *routeMenu = qobject_cast<QMenu *>(obj);
-    if ((type == QEvent::MouseButtonPress || type == QEvent::MouseButtonRelease) && routeMenu != nullptr
-        && (routeMenu == ui->menuRouting_Menu || routeMenu->parent() == ui->menuRouting_Menu)
+    const bool isRoutingMenu = routeMenu != nullptr && (routeMenu == ui->menuRouting_Menu || routeMenu->parent() == ui->menuRouting_Menu);
+    if ((type == QEvent::MouseButtonPress || type == QEvent::MouseButtonRelease) && isRoutingMenu
         && static_cast<QMouseEvent *>(event)->button() == Qt::RightButton) {
         const QAction *action = routeMenu->actionAt(static_cast<QMouseEvent *>(event)->position().toPoint());
         if (const QVariant routeId = action != nullptr ? action->property("routeProfileId") : QVariant(); routeId.isValid()) {
@@ -238,6 +259,22 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event) {
                 QTimer::singleShot(0, this, [this, id = routeId.toInt()] { openRouteProfileEditor(id); });
             }
             return true;
+        }
+    }
+    if (type == QEvent::KeyPress && isRoutingMenu) {
+        const auto *keyEvent = static_cast<QKeyEvent *>(event);
+        const bool editKey = keyEvent->key() == Qt::Key_Menu
+            || keyEvent->key() == Qt::Key_F2
+            || (keyEvent->key() == Qt::Key_F10 && keyEvent->modifiers().testFlag(Qt::ShiftModifier));
+        if (editKey) {
+            if (const QAction *action = routeMenu->activeAction()) {
+                if (const QVariant routeId = action->property("routeProfileId"); routeId.isValid()) {
+                    routeMenu->close();
+                    ui->menuRouting_Menu->close();
+                    QTimer::singleShot(0, this, [this, id = routeId.toInt()] { openRouteProfileEditor(id); });
+                    return true;
+                }
+            }
         }
     }
     if (type == QEvent::MouseButtonPress) {

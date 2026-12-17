@@ -226,9 +226,9 @@ namespace Configs {
 
         // Recognised, but nothing in the endpoint carries them.
         const QSet<QString> vpnfiOvpnUnsupported = {
-            "askpass", "capath", "cryptoapicert", "engine", "extra-certs", "http-proxy", "http-proxy-option",
+            "askpass", "capath", "cryptoapicert", "engine", "extra-certs",
             "inactive", "link-mtu", "management", "management-hold", "management-query-passwords", "no-replay",
-            "ping-exit", "pkcs11-id", "pkcs11-providers", "providers", "socks-proxy", "tls-ciphersuites",
+            "ping-exit", "pkcs11-id", "pkcs11-providers", "providers", "tls-ciphersuites",
             "tls-crypt-v2-verify", "tls-export-cert", "x509-track", "x509-username-field",
         };
 
@@ -672,6 +672,16 @@ namespace Configs {
                 if (vpnfiAccept(key, value, Validation::Int(value, 0, 65535), notes)) out.mtu = value.toInt();
                 continue;
             }
+            if (key == "scramble") {
+                fatal = QObject::tr("`scramble` is a patched OpenVPN obfuscation that the OpenVPN endpoint does not implement, so the server would refuse every connection.");
+                continue;
+            }
+            if (key == "http-proxy" || key == "socks-proxy") {
+                notes << QObject::tr("`%1` was ignored, so this profile connects to the server directly. To keep the proxy, add it as its own profile and build a chain profile with the proxy first and this profile last.").arg(key);
+                continue;
+            }
+            // Options of the proxy reported above.
+            if (key == "http-proxy-option" || key == "http-proxy-retry" || key == "socks-proxy-retry") continue;
 
             if (vpnfiOvpnIgnored.contains(key)) continue;
             if (vpnfiOvpnUnsupported.contains(key)) {
@@ -842,12 +852,13 @@ namespace Configs {
             }
         }
 
-        void vpnfiApplyOcOption(openconnect& out, const QString& name, const QString& value, bool hasValue, QStringList& notes)
+        void vpnfiApplyOcOption(openconnect& out, const QString& name, const QString& value, bool hasValue, QStringList& notes, QString& fatal)
         {
             if (name == "protocol") {
                 static const QSet<QString> flavors = {"anyconnect", "nc", "gp", "pulse", "f5", "fortinet"};
+                // Another flavor would speak AnyConnect to the server, which never connects.
                 if (const auto flavor = value.toLower(); flavors.contains(flavor)) out.flavor = flavor;
-                else notes << QObject::tr("Unsupported OpenConnect protocol, ignored: %1").arg(value);
+                else fatal = QObject::tr("The OpenConnect protocol \"%1\" is not supported; use anyconnect, nc, gp, pulse, f5 or fortinet.").arg(value);
                 return;
             }
             if (name == "juniper") {
@@ -1048,7 +1059,7 @@ namespace Configs {
             notes << QObject::tr("Unknown OpenConnect option, ignored: %1").arg(hasValue ? name + "=" + value : name);
         }
 
-        void vpnfiWalkOcArgs(const QStringList& argv, openconnect& out, QStringList& notes)
+        void vpnfiWalkOcArgs(const QStringList& argv, openconnect& out, QStringList& notes, QString& fatal)
         {
             for (int i = 0; i < argv.size(); i++) {
                 const auto token = argv[i];
@@ -1072,7 +1083,7 @@ namespace Configs {
                         value = argv[++i];
                         hasValue = true;
                     }
-                    vpnfiApplyOcOption(out, name, value, hasValue, notes);
+                    vpnfiApplyOcOption(out, name, value, hasValue, notes, fatal);
                     continue;
                 }
                 if (token.size() > 1 && token.startsWith('-')) {
@@ -1083,13 +1094,13 @@ namespace Configs {
                             break;
                         }
                         if (!vpnfiOcOptionHasValue(name)) {
-                            vpnfiApplyOcOption(out, name, {}, false, notes);
+                            vpnfiApplyOcOption(out, name, {}, false, notes, fatal);
                             continue;
                         }
                         QString value;
                         if (c + 1 < token.size()) value = token.mid(c + 1);
                         else if (i + 1 < argv.size()) value = argv[++i];
-                        vpnfiApplyOcOption(out, name, value, true, notes);
+                        vpnfiApplyOcOption(out, name, value, true, notes, fatal);
                         break;
                     }
                     continue;
@@ -1248,14 +1259,24 @@ namespace Configs {
             argv = vpnfiTokenize(joined);
         } else {
             for (const auto& line : body.split('\n')) {
-                const auto tokens = vpnfiTokenize(line);
-                if (tokens.isEmpty()) continue;
-                if (tokens[0].contains('=')) argv += "--" + tokens[0];
-                else if (tokens.size() > 1) argv += "--" + tokens[0] + "=" + tokens.mid(1).join(' ');
+                if (vpnfiTokenize(line).isEmpty()) continue;
+                // OpenConnect's next_option(): the name ends at whitespace or '=', then whitespace and one '=' are skipped.
+                const auto text = line.trimmed();
+                qsizetype from = 0;
+                while (from < text.size() && !text[from].isSpace() && text[from] != '=') from++;
+                const auto name = text.left(from);
+                bool equals = false;
+                while (from < text.size() && (text[from].isSpace() || (text[from] == '=' && !equals))) {
+                    if (text[from] == '=') equals = true;
+                    from++;
+                }
+                const auto value = vpnfiTokenize(text.mid(from)).join(' ');
+                if (equals || !value.isEmpty()) argv += "--" + name + "=" + value;
+                // An empty argument keeps the walk from taking the next line as the value.
+                else if (vpnfiOcOptionHasValue(name)) argv += "--" + name + "=";
+                else if (vpnfiOcFlags.contains(name) || vpnfiOcIgnored.contains(name)) argv += "--" + name;
                 // A lone word that names no option is the bare server address.
-                else if (vpnfiOcOptionHasValue(tokens[0]) || vpnfiOcFlags.contains(tokens[0]) ||
-                         vpnfiOcIgnored.contains(tokens[0])) argv += "--" + tokens[0];
-                else argv += tokens[0];
+                else argv += name;
             }
         }
         if (argv.isEmpty()) {
@@ -1263,7 +1284,13 @@ namespace Configs {
             flush();
             return false;
         }
-        vpnfiWalkOcArgs(argv, out, notes);
+        QString fatal;
+        vpnfiWalkOcArgs(argv, out, notes, fatal);
+        if (!fatal.isEmpty()) {
+            notes << fatal;
+            flush();
+            return false;
+        }
 
         if (out.server.isEmpty()) {
             notes << QObject::tr("No OpenConnect server address found.");

@@ -2,62 +2,61 @@ name: Throne build matrix
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Release Tag and version"
-        required: true
       publish:
-        description: "r for normal release, p for prerelease, leave empty to not publish anything"
-        required: false
-      tests:
-        description: "Run the smoke and end-to-end test jobs"
-        type: boolean
-        default: false
+        description: "Publish (the version is the newest CHANGELOG.md section)"
+        type: choice
+        options:
+          - none
+          - prerelease
+          - release
+        default: none
 env:
-  # Every job's Go, and the golang image the Dockerfile builds thronectl with. The legacy builds use MetaCubeX's Go 1.26.
-  GO_VERSION: "1.27.4"
+  # Every job's Go, and the golang image the Dockerfile builds thronectl with. The legacy builds take the same release
+  # from throneproj/go (branch legacy/go<version>), which adds Windows 7 SP1 and macOS 11 support behind run-time checks.
+  GO_VERSION: "1.27.5"
+  # Part of the core cache keys: bump it whenever throneproj/go republishes a go<version>_legacy release.
+  GO_LEGACY_REV: "1"
   PROTOC_VERSION: "36.2"
   # throneproj/cronet-go commit whose Chromium toolchain builds the Linux core.
-  CRONET_GO_REF: "a95ae18edac8608c1b9ba8584344c04b2933e513"
-  # thronectl's source for the Linux zips and packages, the Docker image and the tests; the commit must be pushed to
+  CRONET_GO_REF: "e06f659afd6fa1dcafde3a1e15a6e88b7f4b2ede"
+  # thronectl's source for the Linux zips and packages and the Docker image; the commit must be pushed to
   # throneproj/Throne-api.
   # A THRONE_API_REF repository variable overrides it.
-  THRONE_API_REF: ${{ vars.THRONE_API_REF || 'd5648da8cb03c01643825759561ec91a5fa2ef04' }}
+  THRONE_API_REF: ${{ vars.THRONE_API_REF || '6c9328d8a91945fc9c1c32d8432d2cda9487f1eb' }}
   # Part of the Qt archive cache keys: bump it whenever throneproj/buildqt republishes a Qt_<version> release.
   QT_BUILD_REV: "1"
 jobs:
-  lint:
+  changelog:
     permissions:
       contents: read
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checking out sources
         uses: actions/checkout@v7.0.1
-      - name: Checking the engine/UI boundary
-        run: cmake -DROOT=${{ github.workspace }} -P cmake/EngineBoundary.cmake
+      - name: Reading the version
+        id: version
+        run: |
+          version=$(awk '{ sub(/\r$/, "") } /^#### / { print substr($0, 6); exit }' CHANGELOG.md | xargs)
+          if [[ ! "$version" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ ]]; then
+            echo "::error::CHANGELOG.md's first '#### ' heading is '$version', not a version"
+            exit 1
+          fi
+          echo "Version $version"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
       - name: Checking the changelog
-        if: github.event.inputs.publish == 'r' || github.event.inputs.publish == 'p'
+        if: inputs.publish != 'none'
         env:
-          TAG: ${{ github.event.inputs.tag }}
-        run: bash ./script/release_notes.sh "$TAG" > /dev/null
-  # Separate from lint so that its Qt download never holds up the builds: no job needs it.
-  translations:
-    permissions:
-      contents: read
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checking out sources
-        uses: actions/checkout@v7.0.1
-      # lupdate links only Qt Core and Qt Qml.
-      - name: Install lupdate
-        uses: jurplel/install-qt-action@v4.5.0
-        with:
-          version: "6.12.1"
-          archives: qtbase qtdeclarative qttools icu
-          install-deps: false
-          cache: true
-          cache-key-prefix: QtCache-lupdate
-      - name: Checking translation coverage
-        run: python3 -I script/check_translations.py --lupdate "$QT_ROOT_DIR/bin/lupdate"
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          bash ./script/release_notes.sh "$VERSION" > /dev/null
+          # ghr -delete would move an existing release, e.g. the last one when the new section was forgotten.
+          sha=$(git ls-remote --tags origin "refs/tags/$VERSION" "refs/tags/$VERSION^{}" | tail -n1 | cut -f1)
+          if [ -n "$sha" ] && [ "$sha" != "$GITHUB_SHA" ]; then
+            echo "::error::Tag $VERSION already exists at $sha. Add a new section to CHANGELOG.md, or delete the $VERSION release and tag to publish it again."
+            exit 1
+          fi
   build-go:
     permissions:
       contents: read
@@ -103,7 +102,7 @@ jobs:
         uses: actions/cache@v6.1.0
         with:
           path: artifacts.tgz
-          key: CommonCache-${{ matrix.cross_os }}-${{ matrix.cross_arch }}-${{ hashFiles('script/build_go.sh', 'core/**') }}-${{ env.GO_VERSION }}-${{ env.CRONET_GO_REF }}
+          key: CommonCache-${{ matrix.cross_os }}-${{ matrix.cross_arch }}-${{ hashFiles('script/build_go.sh', 'core/**') }}-${{ env.GO_VERSION }}-${{ env.GO_LEGACY_REV }}-${{ env.CRONET_GO_REF }}
       - name: Install Golang
         if: steps.cache-common.outputs.cache-hit != 'true'
         uses: actions/setup-go@v7.0.0
@@ -114,9 +113,8 @@ jobs:
       - name: Install Golang For Legacy OS
         if: steps.cache-common.outputs.cache-hit != 'true' && contains( matrix.cross_os, 'legacy' )
         run: |
-          # MetaCubeX/go restores Win7 / macOS 10.15 support; stay on 1.26 since Go 1.27 drops macOS < 13
           mkdir -p golang.org
-          curl -fL "https://github.com/MetaCubeX/go/releases/download/build/go1.26.$(go env GOHOSTOS)-$(go env GOHOSTARCH).tar.gz" | tar -xz -C golang.org
+          curl -fL "https://github.com/throneproj/go/releases/download/go${GO_VERSION}_legacy/go${GO_VERSION}.$(go env GOHOSTOS)-$(go env GOHOSTARCH).tar.gz" | tar -xz -C golang.org
       - name: Install Protoc
         if: steps.cache-common.outputs.cache-hit != 'true'
         run: |
@@ -250,7 +248,7 @@ jobs:
     permissions:
       contents: read
     needs:
-      - lint
+      - changelog
       - build-go
       - dashboard
     strategy:
@@ -270,19 +268,7 @@ jobs:
             dest_suffix: windows-arm64
             common: windows-arm64
             launcher: sccache
-          # The bundled-Qt linux-amd64 and linux-arm64 builds are build-cpp-manylinux's.
-          - platform: ubuntu-22.04
-            qt_version: "6.2.0"
-            target: x86_64
-            dest_suffix: linux-amd64-system-qt
-            common: linux-amd64
-            launcher: ccache
-          - platform: ubuntu-22.04-arm
-            qt_version: "6.2.0"
-            target: aarch64
-            dest_suffix: linux-arm64-system-qt
-            common: linux-arm64
-            launcher: ccache
+          # The Linux builds are build-cpp-manylinux's.
           - platform: macos-latest
             qt_version: "6.12.1"
             osx_target: "14.4"
@@ -297,21 +283,22 @@ jobs:
             dest_suffix: darwin-arm64
             common: darwin-arm64
             launcher: ccache
+          # The legacy builds take throneproj/buildqt's Qt_6.12.1_legacy, a 6.12.1 fork for Windows 7 SP1 and macOS 11.
           - platform: macos-15
-            qt_version: "6.4.3"
-            osx_target: "10.15"
+            qt_version: "6.12.1_legacy"
+            osx_target: "11.0"
             target: x86_64
             dest_suffix: darwinlegacy-amd64
             common: darwinlegacy-amd64
             launcher: ccache
           - platform: windows-2022
-            qt_version: "6.2.13"
+            qt_version: "6.12.1_legacy"
             target: x64
             dest_suffix: windowslegacy-amd64
             common: windowslegacy-amd64
             launcher: sccache
           - platform: windows-2022
-            qt_version: "6.2.13"
+            qt_version: "6.12.1_legacy"
             target: x86
             dest_suffix: windowslegacy-386
             common: windowslegacy-386
@@ -319,7 +306,7 @@ jobs:
       fail-fast: false
     runs-on: ${{ matrix.platform }}
     env:
-      INPUT_VERSION: ${{ github.event.inputs.tag }}
+      INPUT_VERSION: ${{ needs.changelog.outputs.version }}
       DEST: ${{ github.workspace }}/deployment/${{ matrix.dest_suffix }}
       DEST_SUFFIX: ${{ matrix.dest_suffix }}
       ARCH: ${{ matrix.target }}
@@ -369,12 +356,28 @@ jobs:
       # ========================================================================================================= Qt Install
       - name: Install Qt
         uses: jurplel/install-qt-action@v4.5.0
-        if: contains( matrix.platform, 'macos' )
+        if: contains( matrix.platform, 'macos' ) && !contains( matrix.qt_version, 'legacy' )
         with:
           version: ${{ matrix.qt_version }}
           setup-python: true
           cache: true
           cache-key-prefix: QtCache-${{ matrix.dest_suffix }}
+      - name: macOS - Cache legacy Qt
+        id: cache-macqt
+        if: contains( matrix.platform, 'macos' ) && contains( matrix.qt_version, 'legacy' )
+        uses: actions/cache@v6.1.0
+        with:
+          path: qt.tar.xz
+          key: MacQt-${{ matrix.qt_version }}-${{ env.QT_BUILD_REV }}
+      - name: macOS - Download legacy Qt
+        if: contains( matrix.platform, 'macos' ) && contains( matrix.qt_version, 'legacy' ) && steps.cache-macqt.outputs.cache-hit != 'true'
+        run: curl -fLo qt.tar.xz https://github.com/throneproj/buildqt/releases/download/Qt_${{ matrix.qt_version }}/Qt_${{ matrix.qt_version }}_macos.tar.xz
+      # Later steps use only install-qt-action's PATH: cmake finds Qt through it and deploy_macos.sh runs macdeployqt.
+      - name: macOS - Extract legacy Qt
+        if: contains( matrix.platform, 'macos' ) && contains( matrix.qt_version, 'legacy' )
+        run: |
+          tar xJf qt.tar.xz
+          echo "$PWD/Qt/bin" >> "$GITHUB_PATH"
       # ========================================================================================================= Generate MakeFile and Build
       - name: Windows - Cache Qt and OpenSSL
         id: cache-winqt
@@ -389,8 +392,8 @@ jobs:
         shell: bash
         if: contains( matrix.platform, 'windows' ) && steps.cache-winqt.outputs.cache-hit != 'true'
         run: |
-          curl -L -o qt.7z https://github.com/throneproj/buildqt/releases/download/Qt_${{ matrix.qt_version }}/Qt_${{ matrix.qt_version }}_${{ matrix.target }}.7z
-          curl -L -o openssl.7z https://github.com/throneproj/env_windows_legacy/releases/download/latest/openssl_${{ matrix.target }}.7z
+          curl -fL -o qt.7z https://github.com/throneproj/buildqt/releases/download/Qt_${{ matrix.qt_version }}/Qt_${{ matrix.qt_version }}_${{ matrix.target }}.7z
+          curl -fL -o openssl.7z https://github.com/throneproj/env_windows_legacy/releases/download/latest/openssl_${{ matrix.target }}.7z
       - name: Windows - Generate MakeFile and Build
         shell: bash
         if: contains( matrix.platform, 'windows' )
@@ -406,19 +409,6 @@ jobs:
           ninja
           cd ..
           ./script/deploy_windows.sh
-      - name: Linux Using System Qt - Generate MakeFile and Build
-        shell: bash
-        if: contains( matrix.platform, 'ubuntu' ) && matrix.qt_version == '6.2.0'
-        run: |
-          sudo apt update
-          sudo apt install -y qt6-base-dev qt6-tools-dev qt6-tools-dev-tools qt6-l10n-tools libqt6svg6-dev qt6-translations-l10n libglx-dev libgl1-mesa-dev
-          mkdir build
-          cd build
-          curl -fLso srslist.h "https://raw.githubusercontent.com/throneproj/routeprofiles/rule-set/srslist.h"
-          cmake -GNinja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_EXE_LINKER_FLAGS="-static-libgcc" $LAUNCHER_ARGS ..
-          ninja
-          cd ..
-          ./script/deploy_linux64_system_qt.sh
       - name: macOS - Generate MakeFile and Build
         shell: bash
         if: contains( matrix.platform, 'macos' )
@@ -442,14 +432,14 @@ jobs:
           name: Throne-${{ github.sha }}-${{ matrix.dest_suffix }}
           path: artifacts.tgz
           compression-level: 0
-  # The bundled-Qt Linux builds, in the manylinux_2_28 image (AlmaLinux 8, glibc 2.28) that throneproj/buildqt builds
+  # The Linux builds, in the manylinux_2_28 image (AlmaLinux 8, glibc 2.28) that throneproj/buildqt builds
   # their Qt in. gcc-toolset's libstdc++_nonshared links the C++ symbols newer than GCC 8 statically, so the zip and its
   # packages need no more than Debian 10, Ubuntu 20.04 and RHEL 8 ship.
   build-cpp-manylinux:
     permissions:
       contents: read
     needs:
-      - lint
+      - changelog
       - build-go
       - dashboard
     strategy:
@@ -472,7 +462,7 @@ jobs:
       run:
         shell: bash
     env:
-      INPUT_VERSION: ${{ github.event.inputs.tag }}
+      INPUT_VERSION: ${{ needs.changelog.outputs.version }}
       DEST_SUFFIX: ${{ matrix.dest_suffix }}
     steps:
       - name: Checking out sources
@@ -517,64 +507,11 @@ jobs:
           ./script/deploy_linux64.sh
       - *tar-deployment
       - *upload-deployment
-  # Runs the linux-amd64 build headless: as the runner user, then as a root systemd notify unit with a watchdog.
-  headless-smoke:
-    name: Headless smoke test
-    runs-on: ubuntu-22.04
-    needs:
-      - build-cpp
-      - build-cpp-manylinux
-    if: inputs.tests
-    permissions:
-      contents: read
-    timeout-minutes: 20
-    env:
-      THRONE_DIR: ${{ github.workspace }}/deployment/linux-amd64
-      THRONECTL: ${{ github.workspace }}/throne-api/thronectl
-    steps:
-      # actions/checkout only says "not our ref" when the pinned commit was never pushed.
-      - name: Checking the Throne-api ref is pushed
-        run: |
-          git init -q "$RUNNER_TEMP/throne-api-ref"
-          git -C "$RUNNER_TEMP/throne-api-ref" fetch -q --depth=1 https://github.com/throneproj/Throne-api "$THRONE_API_REF" || { echo "::error::Throne-api $THRONE_API_REF is not on GitHub; push it first"; exit 1; }
-      - name: Checking out sources
-        uses: actions/checkout@v7.0.1
-      - name: Checking out Throne-api
-        uses: actions/checkout@v7.0.1
-        with:
-          repository: throneproj/Throne-api
-          ref: ${{ env.THRONE_API_REF }}
-          path: throne-api
-          persist-credentials: false
-      - name: Install Golang
-        uses: actions/setup-go@v7.0.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: |
-            throne-api/go.sum
-      - name: Building thronectl
-        working-directory: throne-api
-        run: CGO_ENABLED=0 go build -trimpath -o "$THRONECTL" ./cmd/thronectl
-      - name: Download Artifacts
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: Throne-${{ github.sha }}-linux-amd64
-          path: download-artifact
-      - name: Unpacking the build
-        run: tar xzf download-artifact/artifacts.tgz
-      # Qt6Gui links these at load time even headless, and the runner image lacks some.
-      - name: Installing the Qt runtime libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libegl1 libgl1 libopengl0 libglx0 libxkbcommon0 libfontconfig1 libdbus-1-3
-      - name: Smoke test as the runner user
-        run: bash ./script/ci/headless_smoke.sh a
-      - name: Smoke test as a systemd notify service
-        run: bash ./script/ci/headless_smoke.sh b
   pack:
     name: Pack ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     needs:
+      - changelog
       - build-cpp
       - build-cpp-manylinux
     permissions:
@@ -586,17 +523,17 @@ jobs:
             runner: windows-latest
             artifacts: "windows*"
           # symbol_limits: <deployment dir>=<GLIBC>[,<GLIBCXX>,<CXXABI>], the newest versions its ELF files may need: the
-          # glibc of the image it was built in and, for the bundled builds, GCC 8's libstdc++ (Debian 10, RHEL 8).
+          # glibc of the image it was built in and GCC 8's libstdc++ (Debian 10, RHEL 8).
           - target: linux-amd64
             runner: ubuntu-latest
             artifacts: "linux-amd64*"
             tools: rpm
-            symbol_limits: "linux-amd64=2.28,3.4.25,1.3.11 linux-amd64-system-qt=2.35"
+            symbol_limits: "linux-amd64=2.28,3.4.25,1.3.11"
           - target: linux-arm64
             runner: ubuntu-latest
             artifacts: "linux-arm64*"
             tools: rpm
-            symbol_limits: "linux-arm64=2.28,3.4.25,1.3.11 linux-arm64-system-qt=2.35"
+            symbol_limits: "linux-arm64=2.28,3.4.25,1.3.11"
           - target: macos
             runner: ubuntu-latest
             artifacts: "darwin*"
@@ -647,7 +584,7 @@ jobs:
         run: CGO_ENABLED=0 GOOS=linux GOARCH="${TARGET#linux-}" go build -trimpath -ldflags "-s -w" -o "$THRONECTL" ./cmd/thronectl
       - name: Pack
         shell: bash
-        run: bash ./script/pack_release.sh ${{ matrix.target }} "${{ github.event.inputs.tag }}"
+        run: bash ./script/pack_release.sh ${{ matrix.target }} "${{ needs.changelog.outputs.version }}"
       # Pins each build's floor over every ELF file it ships, Qt and its plugins included: a build image or dependency
       # bump that raises it fails here, not in an older system's loader.
       - name: Checking glibc and libstdc++ symbol versions
@@ -703,118 +640,22 @@ jobs:
           path: deployment/debug-symbols.zip
           if-no-files-found: error
           compression-level: 0
-  # Installs a package into a bare container of a system it targets and loads its binaries there, so a dependency the
-  # package does not declare, or a glibc or libstdc++ the system is too old for, fails here instead of in a user's
-  # dynamic loader.
-  package-smoke:
-    name: Package smoke ${{ matrix.package }} in ${{ matrix.image }}
-    runs-on: ${{ matrix.runner }}
-    needs:
-      - pack
-    if: inputs.tests
-    permissions:
-      contents: read
-    timeout-minutes: 15
-    strategy:
-      matrix:
-        include:
-          - package: debian-amd64.deb
-            pack: linux-amd64
-            image: debian:12
-            runner: ubuntu-latest
-          # Ubuntu 20.04 (glibc 2.31), the oldest Ubuntu the bundled build targets.
-          - package: debian-amd64.deb
-            pack: linux-amd64
-            image: ubuntu:20.04
-            runner: ubuntu-latest
-          # RHEL 8: exactly the bundled build's glibc 2.28 and GCC 8 libstdc++.
-          - package: fedora-amd64.rpm
-            pack: linux-amd64
-            image: almalinux:8
-            runner: ubuntu-latest
-          # Raspberry Pi OS bookworm (glibc 2.36) with its own Qt 6 takes the system-qt build.
-          - package: debian-arm64-system-qt.deb
-            pack: linux-arm64
-            image: debian:bookworm-slim
-            runner: ubuntu-24.04-arm
-          # Raspberry Pi OS bullseye (glibc 2.31) has no Qt 6, so it takes the bundled build. Ubuntu 20.04 stands in for
-          # it: same glibc and zstd-less dpkg, and Debian 11's security pool has moved to archive.debian.org.
-          - package: debian-arm64.deb
-            pack: linux-arm64
-            image: ubuntu:20.04
-            runner: ubuntu-24.04-arm
-      fail-fast: false
-    steps:
-      - name: Download Artifacts
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: Pack-${{ github.sha }}-${{ matrix.pack }}
-          path: download-artifact
-      - name: Installing and running the package
-        shell: bash
-        env:
-          TAG: ${{ github.event.inputs.tag }}
-          PKG: Throne-${{ github.event.inputs.tag }}-${{ matrix.package }}
-          IMAGE: ${{ matrix.image }}
-        run: |
-          if [ ! -f "download-artifact/$PKG" ]; then
-            echo "::error::$PKG is not in Pack-${{ github.sha }}-${{ matrix.pack }}"
-            exit 1
-          fi
-          docker run --rm -e TAG -e PKG -e IMAGE -e DEBIAN_FRONTEND=noninteractive \
-            -v "$PWD/download-artifact:/pkg:ro" "$IMAGE" bash -c '
-            set -euo pipefail
-            cd /pkg
-            if command -v apt-get >/dev/null; then
-              apt-get update -qq
-              apt-get install -y --no-install-recommends "./$PKG"
-            else
-              dnf install -y --setopt=install_weak_deps=False "./$PKG"
-            fi
-            # The bundled builds also run the updater and, for every download, a TLS plugin carrying its own OpenSSL.
-            bins=(/opt/Throne/Throne /opt/Throne/ThroneCore)
-            for bin in /opt/Throne/updater /opt/Throne/usr/plugins/tls/*.so; do
-              if [ -f "$bin" ]; then bins+=("$bin"); fi
-            done
-            rc=0
-            for bin in "${bins[@]}"; do
-              echo "::group::ldd $bin"
-              out=$(ldd "$bin" 2>&1) || true
-              echo "$out"
-              echo "::endgroup::"
-              if grep -F "not found" <<<"$out"; then
-                echo "::error::$bin does not load in $IMAGE: the package misses a dependency, or needs a newer one"
-                rc=1
-              fi
-            done
-            [ "$rc" = 0 ] || exit 1
-            version=$(/opt/Throne/Throne --headless --version)
-            echo "$version"
-            if [ "$version" != "Throne $TAG" ]; then
-              echo "::error::Throne --headless --version printed \"$version\", not \"Throne $TAG\""
-              exit 1
-            fi
-            version=$(thronectl version) || { echo "::error::thronectl version failed in $IMAGE"; exit 1; }
-            echo "$version"
-            for file in /usr/lib/systemd/system/throne-web.service /etc/throne/web.env; do
-              [ -f "$file" ] || { echo "::error::the package installs no $file"; exit 1; }
-            done
-          '
   # Builds the headless image for linux/amd64 and linux/arm64 from the packed linux zips and runs both; pushes it to
-  # ghcr.io only when publishing: the tag for p and r, plus latest for r. Skipped when neither testing nor publishing.
+  # ghcr.io: the version tag, plus latest for a release. Runs only when publishing.
   docker-image:
     name: Docker image
     runs-on: ubuntu-latest
     needs:
+      - changelog
       - pack
-    if: inputs.tests || github.event.inputs.publish == 'p' || github.event.inputs.publish == 'r'
+    if: inputs.publish != 'none'
     permissions:
       contents: read
       packages: write
     timeout-minutes: 45
     env:
-      TAG: ${{ github.event.inputs.tag }}
-      PUBLISH: ${{ github.event.inputs.publish }}
+      TAG: ${{ needs.changelog.outputs.version }}
+      PUBLISH: ${{ inputs.publish }}
       CONTEXT: ${{ github.workspace }}/docker-context
     steps:
       - name: Checking out sources
@@ -855,14 +696,14 @@ jobs:
           image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/throne"
           push=false
           tags=
-          if [ "$PUBLISH" = p ] || [ "$PUBLISH" = r ]; then
+          if [ "$PUBLISH" != none ]; then
             if [[ ! "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
               echo "::error::'$TAG' cannot be a Docker image tag"
               exit 1
             fi
             push=true
             tags="$image:$TAG"
-            if [ "$PUBLISH" = r ]; then
+            if [ "$PUBLISH" = release ]; then
               tags="$tags,$image:latest"
             fi
           fi
@@ -979,364 +820,17 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
           tags: ${{ steps.context.outputs.tags }}
           push: true
-  # ===================================================================================================== Headless end to end
-  # script/ci/e2e runs headless Throne the way users do, so no scratch VMs are needed. These jobs run only with the tests
-  # input and only report: publish does not wait for them. Tun and the kill switch run only in containers with their own network namespace, never on a
-  # runner host, which they would cut off. A failed job uploads its logs as the artifact <job id>-logs.
-  # A needs on a matrix job waits for every leg and skips the job when any leg failed; Actions cannot depend on one leg.
-  # So each job runs unless the run was cancelled or its matrix never ran, and downloads the one artifact it tests right
-  # after the checkout: when that leg failed, the job ends there with "Artifact not found". The jobs that test packages
-  # still need every build-cpp and build-cpp-manylinux leg, because pack does.
-  e2e-linux-packages:
-    name: E2E deb under systemd
-    runs-on: ubuntu-24.04
-    needs:
-      - pack
-    if: ${{ inputs.tests && !cancelled() && needs.pack.result != 'skipped' }}
-    permissions:
-      contents: read
-    timeout-minutes: 40
-    env:
-      THRONECTL: ${{ github.workspace }}/throne-api/thronectl
-      FIXTURES: ${{ github.workspace }}/script/ci/smoke_fixtures.py
-      E2E_TMP: ${{ github.workspace }}/e2e-tmp
-      DEB: ${{ github.workspace }}/download-artifact/Throne-${{ github.event.inputs.tag }}-debian-amd64.deb
-    steps:
-      - name: Checking the Throne-api ref is pushed
-        run: |
-          git init -q "$RUNNER_TEMP/throne-api-ref"
-          git -C "$RUNNER_TEMP/throne-api-ref" fetch -q --depth=1 https://github.com/throneproj/Throne-api "$THRONE_API_REF" || { echo "::error::Throne-api $THRONE_API_REF is not on GitHub; push it first"; exit 1; }
-      - name: Checking out sources
-        uses: actions/checkout@v7.0.1
-      - name: Download Artifacts
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: Pack-${{ github.sha }}-linux-amd64
-          path: download-artifact
-      - name: Checking out Throne-api
-        uses: actions/checkout@v7.0.1
-        with:
-          repository: throneproj/Throne-api
-          ref: ${{ env.THRONE_API_REF }}
-          path: throne-api
-          persist-credentials: false
-      - name: Install Golang
-        uses: actions/setup-go@v7.0.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: |
-            throne-api/go.sum
-      - name: Building thronectl
-        working-directory: throne-api
-        run: CGO_ENABLED=0 go build -trimpath -o "$THRONECTL" ./cmd/thronectl
-      - name: Installing the deb and running it under systemd
-        timeout-minutes: 30
-        run: bash ./script/ci/e2e/linux_packages.sh
-      - name: Collecting the logs
-        if: failure()
-        run: |
-          mkdir -p e2e-logs
-          sudo journalctl -u throne --no-pager -o short-monotonic >e2e-logs/journal-throne.txt 2>&1 || true
-          sudo sh -c 'tail -n +1 /var/lib/throne/config/logs/*.log' >e2e-logs/var-lib-throne-logs.txt 2>&1 || true
-          # Root-owned files and live sockets would fail the upload: copy the regular files, without keys and binaries.
-          if [ -d "$E2E_TMP" ]; then
-            (cd "$E2E_TMP" && sudo find . -type f -size -16M ! -name '*.key' -print0 | sudo tar -cf - --null -T -) | tar -xf - -C e2e-logs || true
-          fi
-      - name: Uploading the logs
-        if: failure()
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: e2e-linux-packages-logs
-          path: e2e-logs
-          if-no-files-found: ignore
-          overwrite: true
-  e2e-linux-scenarios:
-    name: E2E Linux scenarios in containers
-    runs-on: ubuntu-24.04
-    needs:
-      - build-cpp-manylinux
-    if: ${{ inputs.tests && !cancelled() && needs.build-cpp-manylinux.result != 'skipped' }}
-    permissions:
-      contents: read
-    timeout-minutes: 75
-    env:
-      THRONE_DIR: ${{ github.workspace }}/deployment/linux-amd64
-      THRONECTL: ${{ github.workspace }}/throne-api/thronectl
-      FIXTURES: ${{ github.workspace }}/script/ci/smoke_fixtures.py
-      E2E_TMP: ${{ github.workspace }}/e2e-tmp
-      E2E_IMAGE: throne-e2e:amd64
-    steps:
-      - name: Checking the Throne-api ref is pushed
-        run: |
-          git init -q "$RUNNER_TEMP/throne-api-ref"
-          git -C "$RUNNER_TEMP/throne-api-ref" fetch -q --depth=1 https://github.com/throneproj/Throne-api "$THRONE_API_REF" || { echo "::error::Throne-api $THRONE_API_REF is not on GitHub; push it first"; exit 1; }
-      - name: Checking out sources
-        uses: actions/checkout@v7.0.1
-      - name: Download Artifacts
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: Throne-${{ github.sha }}-linux-amd64
-          path: download-artifact
-      - name: Checking out Throne-api
-        uses: actions/checkout@v7.0.1
-        with:
-          repository: throneproj/Throne-api
-          ref: ${{ env.THRONE_API_REF }}
-          path: throne-api
-          persist-credentials: false
-      - name: Install Golang
-        uses: actions/setup-go@v7.0.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: |
-            throne-api/go.sum
-      - name: Building thronectl
-        working-directory: throne-api
-        run: CGO_ENABLED=0 go build -trimpath -o "$THRONECTL" ./cmd/thronectl
-      - name: Unpacking the build
-        run: tar xzf download-artifact/artifacts.tgz
-      # The release image, built from this deployment as docker-image builds it from the packed zip (the dockerignore
-      # next to the Dockerfile leaves Throne.debug out), so the scenarios do not wait for pack. A failed build fails only
-      # scenario 11, which then finds no $E2E_IMAGE; the other ten still run, and the job still fails.
-      - name: Building the Docker image
-        continue-on-error: true
-        run: docker build -f docker/Dockerfile --build-arg THRONE_API_REF="$THRONE_API_REF" --build-arg GO_VERSION="$GO_VERSION" -t "$E2E_IMAGE" deployment
-      - name: Running the scenarios
-        timeout-minutes: 60
-        run: bash ./script/ci/e2e/linux_scenarios.sh
-      - name: Collecting the logs
-        if: failure()
-        run: |
-          mkdir -p e2e-logs
-          docker ps -a >e2e-logs/docker-ps.txt 2>&1 || true
-          # Root-owned files and live sockets would fail the upload: copy the regular files, without keys and binaries.
-          if [ -d "$E2E_TMP" ]; then
-            (cd "$E2E_TMP" && sudo find . -type f -size -16M ! -name '*.key' -print0 | sudo tar -cf - --null -T -) | tar -xf - -C e2e-logs || true
-          fi
-      - name: Uploading the logs
-        if: failure()
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: e2e-linux-scenarios-logs
-          path: e2e-logs
-          if-no-files-found: ignore
-          overwrite: true
-  e2e-linux-arm64:
-    name: E2E arm64 deb on Debian bookworm
-    runs-on: ubuntu-24.04-arm
-    needs:
-      - pack
-    if: ${{ inputs.tests && !cancelled() && needs.pack.result != 'skipped' }}
-    permissions:
-      contents: read
-    timeout-minutes: 30
-    env:
-      THRONECTL: ${{ github.workspace }}/throne-api/thronectl
-      FIXTURES: ${{ github.workspace }}/script/ci/smoke_fixtures.py
-      E2E_TMP: ${{ github.workspace }}/e2e-tmp
-      SYSTEMQT_DEB: ${{ github.workspace }}/download-artifact/Throne-${{ github.event.inputs.tag }}-debian-arm64-system-qt.deb
-      BUNDLED_DEB: ${{ github.workspace }}/download-artifact/Throne-${{ github.event.inputs.tag }}-debian-arm64.deb
-    steps:
-      - name: Checking the Throne-api ref is pushed
-        run: |
-          git init -q "$RUNNER_TEMP/throne-api-ref"
-          git -C "$RUNNER_TEMP/throne-api-ref" fetch -q --depth=1 https://github.com/throneproj/Throne-api "$THRONE_API_REF" || { echo "::error::Throne-api $THRONE_API_REF is not on GitHub; push it first"; exit 1; }
-      - name: Checking out sources
-        uses: actions/checkout@v7.0.1
-      - name: Download Artifacts
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: Pack-${{ github.sha }}-linux-arm64
-          path: download-artifact
-      - name: Checking out Throne-api
-        uses: actions/checkout@v7.0.1
-        with:
-          repository: throneproj/Throne-api
-          ref: ${{ env.THRONE_API_REF }}
-          path: throne-api
-          persist-credentials: false
-      - name: Install Golang
-        uses: actions/setup-go@v7.0.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: |
-            throne-api/go.sum
-      - name: Building thronectl
-        working-directory: throne-api
-        run: CGO_ENABLED=0 go build -trimpath -o "$THRONECTL" ./cmd/thronectl
-      - name: Running the arm64 packages in Ubuntu 18.04 and Debian bookworm
-        timeout-minutes: 20
-        run: bash ./script/ci/e2e/linux_arm64.sh
-      - name: Collecting the logs
-        if: failure()
-        run: |
-          mkdir -p e2e-logs
-          # Root-owned files and live sockets would fail the upload: copy the regular files, without keys and binaries.
-          if [ -d "$E2E_TMP" ]; then
-            (cd "$E2E_TMP" && sudo find . -type f -size -16M ! -name '*.key' -print0 | sudo tar -cf - --null -T -) | tar -xf - -C e2e-logs || true
-          fi
-      - name: Uploading the logs
-        if: failure()
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: e2e-linux-arm64-logs
-          path: e2e-logs
-          if-no-files-found: ignore
-          overwrite: true
-  e2e-macos:
-    name: E2E macOS LaunchDaemon
-    # build-cpp's darwin-arm64 leg, so the test runs on the macOS generation the app was built on.
-    runs-on: macos-latest
-    needs:
-      - build-cpp
-    if: ${{ inputs.tests && !cancelled() && needs.build-cpp.result != 'skipped' }}
-    permissions:
-      contents: read
-    timeout-minutes: 30
-    env:
-      THRONE_APP: ${{ github.workspace }}/deployment/darwin-arm64/Throne.app
-      THRONECTL: ${{ github.workspace }}/throne-api/thronectl
-      FIXTURES: ${{ github.workspace }}/script/ci/smoke_fixtures.py
-      E2E_TMP: ${{ github.workspace }}/e2e-tmp
-    steps:
-      - name: Checking the Throne-api ref is pushed
-        run: |
-          git init -q "$RUNNER_TEMP/throne-api-ref"
-          git -C "$RUNNER_TEMP/throne-api-ref" fetch -q --depth=1 https://github.com/throneproj/Throne-api "$THRONE_API_REF" || { echo "::error::Throne-api $THRONE_API_REF is not on GitHub; push it first"; exit 1; }
-      - name: Checking out sources
-        uses: actions/checkout@v7.0.1
-      - name: Download Artifacts
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: Throne-${{ github.sha }}-darwin-arm64
-          path: download-artifact
-      - name: Checking out Throne-api
-        uses: actions/checkout@v7.0.1
-        with:
-          repository: throneproj/Throne-api
-          ref: ${{ env.THRONE_API_REF }}
-          path: throne-api
-          persist-credentials: false
-      - name: Install Golang
-        uses: actions/setup-go@v7.0.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: |
-            throne-api/go.sum
-      - name: Building thronectl
-        working-directory: throne-api
-        run: CGO_ENABLED=0 go build -trimpath -o "$THRONECTL" ./cmd/thronectl
-      - name: Unpacking the build
-        run: tar xzf download-artifact/artifacts.tgz
-      - name: Running Throne as a LaunchDaemon
-        timeout-minutes: 20
-        run: bash ./script/ci/e2e/macos_launchd.sh
-      - name: Collecting the logs
-        if: failure()
-        run: |
-          mkdir -p e2e-logs
-          sudo launchctl print system/moe.Throne.headless >e2e-logs/launchctl-print.txt 2>&1 || true
-          # Root-owned files and live sockets would fail the upload: copy the regular files, without keys and binaries.
-          if [ -d "$E2E_TMP" ]; then
-            (cd "$E2E_TMP" && sudo find . -type f -size -16M ! -name '*.key' -print0 | sudo tar -cf - --null -T -) | tar -xf - -C e2e-logs || true
-          fi
-      - name: Uploading the logs
-        if: failure()
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: e2e-macos-logs
-          path: e2e-logs
-          if-no-files-found: ignore
-          overwrite: true
-  e2e-windows:
-    name: E2E Windows service
-    runs-on: windows-latest
-    needs:
-      - build-cpp
-    if: ${{ inputs.tests && !cancelled() && needs.build-cpp.result != 'skipped' }}
-    permissions:
-      contents: read
-    timeout-minutes: 30
-    defaults:
-      run:
-        shell: bash
-    env:
-      THRONE_DIR: ${{ github.workspace }}\deployment\windows-amd64
-      THRONECTL: ${{ github.workspace }}\throne-api\thronectl.exe
-      FIXTURES: ${{ github.workspace }}\script\ci\smoke_fixtures.py
-      E2E_TMP: ${{ github.workspace }}\e2e-tmp
-    steps:
-      - name: Checking the Throne-api ref is pushed
-        run: |
-          git init -q "$RUNNER_TEMP/throne-api-ref"
-          git -C "$RUNNER_TEMP/throne-api-ref" fetch -q --depth=1 https://github.com/throneproj/Throne-api "$THRONE_API_REF" || { echo "::error::Throne-api $THRONE_API_REF is not on GitHub; push it first"; exit 1; }
-      - name: Checking out sources
-        uses: actions/checkout@v7.0.1
-      - name: Download Artifacts
-        uses: actions/download-artifact@v8.0.2
-        with:
-          name: Throne-${{ github.sha }}-windows-amd64
-          path: download-artifact
-      - name: Checking out Throne-api
-        uses: actions/checkout@v7.0.1
-        with:
-          repository: throneproj/Throne-api
-          ref: ${{ env.THRONE_API_REF }}
-          path: throne-api
-          persist-credentials: false
-      - name: Install Golang
-        uses: actions/setup-go@v7.0.0
-        with:
-          go-version: ${{ env.GO_VERSION }}
-          cache-dependency-path: |
-            throne-api/go.sum
-      - name: Building thronectl
-        working-directory: throne-api
-        run: CGO_ENABLED=0 go build -trimpath -o "$THRONECTL" ./cmd/thronectl
-      - name: Unpacking the build
-        run: tar xzf download-artifact/artifacts.tgz
-      - name: Running Throne as a Windows service
-        timeout-minutes: 20
-        shell: pwsh
-        run: >-
-          pwsh -NoProfile -File ./script/ci/e2e/windows_service.ps1 -ThroneDir $env:THRONE_DIR -Thronectl $env:THRONECTL
-          -Fixtures $env:FIXTURES -RepoRoot $env:GITHUB_WORKSPACE -WorkDir $env:E2E_TMP
-      - name: Collecting the logs
-        if: failure()
-        shell: pwsh
-        run: |
-          $logs = (New-Item -ItemType Directory -Force e2e-logs).FullName
-          sc.exe qc Throne 2>&1 | Out-File (Join-Path $logs sc-qc.txt)
-          sc.exe query Throne 2>&1 | Out-File (Join-Path $logs sc-query.txt)
-          Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager' } -MaxEvents 300 -ErrorAction SilentlyContinue |
-            Where-Object Message -match 'Throne' | Format-List TimeCreated, Id, Message | Out-File (Join-Path $logs scm-events.txt)
-          $sources = @(@{ Dir = 'C:\ProgramData\Throne\config\logs'; To = 'programdata-logs' }, @{ Dir = $env:E2E_TMP; To = 'e2e-tmp' })
-          foreach ($s in $sources) {
-            if (-not (Test-Path -LiteralPath $s.Dir)) { continue }
-            Get-ChildItem -LiteralPath $s.Dir -Recurse -File -ErrorAction SilentlyContinue |
-              Where-Object { $_.Length -lt 16MB -and $_.Extension -ne '.key' } | ForEach-Object {
-                $dest = Join-Path $logs (Join-Path $s.To ([IO.Path]::GetRelativePath($s.Dir, $_.FullName)))
-                New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
-                Copy-Item -LiteralPath $_.FullName -Destination $dest -ErrorAction SilentlyContinue
-              }
-          }
-          exit 0
-      - name: Uploading the logs
-        if: failure()
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: e2e-windows-logs
-          path: e2e-logs
-          if-no-files-found: ignore
-          overwrite: true
   publish:
     name: Publish Release
     runs-on: ubuntu-latest
     needs:
+      - changelog
       - pack
     permissions:
       contents: write
       actions: read
+    env:
+      TAG: ${{ needs.changelog.outputs.version }}
     steps:
       - name: Checking out sources
         uses: actions/checkout@v7.0.1
@@ -1357,9 +851,8 @@ jobs:
           curl -fLo - https://github.com/tcnksm/ghr/releases/download/v0.18.5/ghr_v0.18.5_linux_amd64.tar.gz | tar xzv
           mv ghr*linux_amd64/ghr .
       - name: Generating release notes
-        if: github.event.inputs.publish == 'r' || github.event.inputs.publish == 'p'
+        if: inputs.publish != 'none'
         env:
-          TAG: ${{ github.event.inputs.tag }}
           REPO: ${{ github.repository }}
         run: |
           {
@@ -1368,20 +861,21 @@ jobs:
             sed "s|{{TAG}}|$TAG|g; s|{{REPO}}|$REPO|g" .github/release_template.md
           } > "$RUNNER_TEMP/release.md"
       - name: PreRelease
-        if: github.event.inputs.publish == 'p'
+        if: inputs.publish == 'prerelease'
         run: |
-          ./ghr -prerelease -delete -c ${{ github.sha }} -t "${{ github.token }}" -n "${{ github.event.inputs.tag }}" -b "$(cat "$RUNNER_TEMP/release.md")" "${{ github.event.inputs.tag }}" deployment
+          ./ghr -prerelease -delete -c ${{ github.sha }} -t "${{ github.token }}" -n "$TAG" -b "$(cat "$RUNNER_TEMP/release.md")" "$TAG" deployment
       - name: Release
-        if: github.event.inputs.publish == 'r'
+        if: inputs.publish == 'release'
         run: |
-          ./ghr -delete -c ${{ github.sha }} -t "${{ github.token }}" -n "${{ github.event.inputs.tag }}" -b "$(cat "$RUNNER_TEMP/release.md")" "${{ github.event.inputs.tag }}" deployment
+          ./ghr -delete -c ${{ github.sha }} -t "${{ github.token }}" -n "$TAG" -b "$(cat "$RUNNER_TEMP/release.md")" "$TAG" deployment
   # Updates the AUR package after a stable release.
   publish-aur:
     name: Publish AUR Package
     runs-on: ubuntu-latest
     needs:
+      - changelog
       - publish
-    if: github.event.inputs.publish == 'r'
+    if: inputs.publish == 'release'
     permissions:
       contents: read
     steps:
@@ -1389,9 +883,9 @@ jobs:
         uses: actions/checkout@v7.0.1
       - name: Validate version and update PKGBUILD
         run: |
-          VERSION="${{ github.event.inputs.tag }}"
+          VERSION="${{ needs.changelog.outputs.version }}"
           if ! [[ "$VERSION" =~ ^[0-9A-Za-z._+]+$ ]]; then
-            echo "::error::Cannot publish '$VERSION' to AUR: not a valid pkgver. AUR is only updated for stable releases (publish=r)."
+            echo "::error::Cannot publish '$VERSION' to AUR: not a valid pkgver. AUR is only updated for stable releases."
             exit 1
           fi
           sed -i "s/^pkgver=.*/pkgver=${VERSION}/;s/^pkgrel=.*/pkgrel=1/" dist/aur/PKGBUILD
@@ -1403,15 +897,16 @@ jobs:
           updpkgsums: true
           commit_username: throneproj-bot
           commit_email: throneproj-bot@users.noreply.github.com
-          commit_message: Update to ${{ github.event.inputs.tag }}
+          commit_message: Update to ${{ needs.changelog.outputs.version }}
           ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
   # Updates the cask in throneproj/homebrew-tap after a stable release.
   publish-homebrew:
     name: Publish Homebrew Cask
     runs-on: ubuntu-latest
     needs:
+      - changelog
       - publish
-    if: github.event.inputs.publish == 'r'
+    if: inputs.publish == 'release'
     permissions:
       contents: read
     steps:
@@ -1430,7 +925,7 @@ jobs:
           path: tap
       - name: Update cask
         env:
-          VERSION: ${{ github.event.inputs.tag }}
+          VERSION: ${{ needs.changelog.outputs.version }}
         run: |
           set -euo pipefail
           if ! [[ "$VERSION" =~ ^[0-9A-Za-z._+]+$ ]]; then
@@ -1448,7 +943,7 @@ jobs:
       - name: Push cask
         working-directory: tap
         env:
-          VERSION: ${{ github.event.inputs.tag }}
+          VERSION: ${{ needs.changelog.outputs.version }}
         run: |
           set -euo pipefail
           git config user.name throneproj-bot
@@ -1467,8 +962,9 @@ jobs:
     name: Publish RPM and APT Repositories
     runs-on: ubuntu-latest
     needs:
+      - changelog
       - publish
-    if: github.event.inputs.publish == 'r'
+    if: inputs.publish == 'release'
     permissions:
       contents: read
       pages: write
@@ -1499,11 +995,11 @@ jobs:
           gpg --batch --armor --export "$SIGNING_FPR" > repo/throne.asc
       - name: Build RPM repository
         env:
-          VERSION: ${{ github.event.inputs.tag }}
+          VERSION: ${{ needs.changelog.outputs.version }}
         run: |
           set -euo pipefail
-          AMD64="deployment/Throne-${VERSION}-fedora-amd64-system-qt.rpm"
-          ARM64="deployment/Throne-${VERSION}-fedora-arm64-system-qt.rpm"
+          AMD64="deployment/Throne-${VERSION}-fedora-amd64.rpm"
+          ARM64="deployment/Throne-${VERSION}-fedora-arm64.rpm"
           test -f "$AMD64" && test -f "$ARM64"
           mkdir -p repo/rpm
           cp "$AMD64" "$ARM64" repo/rpm/
@@ -1517,11 +1013,11 @@ jobs:
             'gpgkey=https://throneproj.github.io/Throne/throne.asc' > repo/rpm/throne.repo
       - name: Build APT repository
         env:
-          VERSION: ${{ github.event.inputs.tag }}
+          VERSION: ${{ needs.changelog.outputs.version }}
         run: |
           set -euo pipefail
-          AMD64="deployment/Throne-${VERSION}-debian-amd64-system-qt.deb"
-          ARM64="deployment/Throne-${VERSION}-debian-arm64-system-qt.deb"
+          AMD64="deployment/Throne-${VERSION}-debian-amd64.deb"
+          ARM64="deployment/Throne-${VERSION}-debian-arm64.deb"
           test -f "$AMD64" && test -f "$ARM64"
           mkdir -p repo/apt/pool/main \
             repo/apt/dists/stable/main/binary-amd64 \

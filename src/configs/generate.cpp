@@ -53,13 +53,15 @@ namespace Configs {
         void buildNTPSection(BuildContext &ctx) {
             const auto &settings = *dataManager->settingsRepo;
             if (!settings.enable_ntp) return;
-            ctx.result->coreConfig["ntp"] = QJsonObject{
+            QJsonObject ntp{
                 {"enabled", true},
                 {"server", settings.ntp_server_address},
                 {"server_port", settings.ntp_server_port},
-                {"interval", settings.ntp_interval},
                 {"detour", (settings.ntp_outbound == tags::proxy && ctx.policy.ntpViaProxy) ? tags::proxy : tags::direct},
             };
+            // The core refuses an empty or malformed interval; without one it uses 30m.
+            if (const auto interval = settings.ntp_interval.trimmed(); IsValidDuration(interval)) ntp["interval"] = interval;
+            ctx.result->coreConfig["ntp"] = ntp;
         }
 
         void buildCertificateSection(BuildContext &ctx) {
@@ -351,12 +353,14 @@ namespace Configs {
                 }
                 // Throne never runs these; it prepends its own bridge inbound instead.
                 xrayConf.remove("inbounds");
+                // Checked as buildOutboundChain runs it: Xray now refuses the legacy shapes this rewrites.
+                UpgradeXrayConfig(xrayConf);
                 if (offline) return true;
                 bool ok;
                 auto resp = API::defaultClient->CheckConfig(&ok, QJsonObject2QString(xrayConf, true), true);
                 if (!ok) return coreCallFailed(resp);
                 if (resp.isEmpty()) return true;
-                // Left to fail at test time so handleXrayGeoAssetError() can name the missing category.
+                // Left to fail in its own test, where HandleXrayGeoError() names the missing file or category.
                 if (resp.contains("geoip.dat") || resp.contains("geosite.dat")) return true;
                 MW_show_log("Invalid Xray ent " + ent->outbound->name + ": " + resp);
                 return false;

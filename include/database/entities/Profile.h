@@ -16,6 +16,7 @@
 #include "include/configs/outbounds/http.h"
 #include "include/configs/outbounds/hysteria.h"
 #include "include/configs/outbounds/masque.h"
+#include "include/configs/outbounds/masqueClient.h"
 #include "include/configs/outbounds/shadowsocks.h"
 #include "include/configs/outbounds/ssh.h"
 #include "include/configs/outbounds/trojan.h"
@@ -24,6 +25,7 @@
 #include "include/configs/outbounds/naive.h"
 #include "include/configs/outbounds/openvpn.h"
 #include "include/configs/outbounds/openconnect.h"
+#include "include/configs/outbounds/ikev2.h"
 #include "include/configs/outbounds/shadowtls.h"
 #include "include/configs/outbounds/vless.h"
 #include "include/configs/outbounds/vmess.h"
@@ -78,9 +80,11 @@ namespace Configs {
         // Untested profiles are neither; a kLatencyConnectOnly tunnel counts as working.
         [[nodiscard]] bool IsWorking() const { return latency > 0 || latency == kLatencyConnectOnly; }
 
-        [[nodiscard]] bool IsUnavailable() const {
-            return latency < 0 && latency != kLatencyConnectOnly && latency != kLatencyInconclusive;
+        [[nodiscard]] static bool IsUnavailable(int ms) {
+            return ms < 0 && ms != kLatencyConnectOnly && ms != kLatencyInconclusive;
         }
+
+        [[nodiscard]] bool IsUnavailable() const { return IsUnavailable(latency); }
 
         // Untested and inconclusive profiles have none: a no-network result counts as never measured.
         [[nodiscard]] bool HasLatencyResult() const { return latency != 0 && latency != kLatencyInconclusive; }
@@ -95,8 +99,6 @@ namespace Configs {
 
         // Epoch seconds of the stored service check; 0 without one.
         [[nodiscard]] qint64 ServiceCheckedAt() const;
-
-        [[nodiscard]] QColor DisplayLatencyColor() const;
 
         [[nodiscard]] QString DisplayTraffic() const;
         void ResetTraffic();
@@ -177,12 +179,20 @@ namespace Configs {
             return dynamic_cast<Configs::masque *>(outbound.get());
         };
 
+        [[nodiscard]] Configs::masqueClient *MasqueClient() const {
+            return dynamic_cast<Configs::masqueClient *>(outbound.get());
+        };
+
         [[nodiscard]] Configs::openvpn *OpenVPN() const {
             return dynamic_cast<Configs::openvpn *>(outbound.get());
         };
 
         [[nodiscard]] Configs::openconnect *OpenConnect() const {
             return dynamic_cast<Configs::openconnect *>(outbound.get());
+        };
+
+        [[nodiscard]] Configs::ikev2 *IKEv2() const {
+            return dynamic_cast<Configs::ikev2 *>(outbound.get());
         };
 
         [[nodiscard]] Configs::Custom *Custom() const {

@@ -1,6 +1,8 @@
 #include "include/configs/common/Outbound.h"
 #include "include/configs/common/utils.h"
+#include "include/configs/outbounds/http.h"
 #include "include/configs/outbounds/masque.h"
+#include "include/configs/outbounds/masqueClient.h"
 #include "include/configs/outbounds/naive.h"
 #include "include/configs/outbounds/trusttunnel.h"
 
@@ -26,6 +28,8 @@ namespace Configs {
         {
             // warpmasque falls back to HTTP/2 over TCP unless that is turned off.
             if (const auto m = dynamic_cast<masque*>(&out)) return m->http_version == 2 || !m->disable_version_fallback;
+            if (const auto m = dynamic_cast<masqueClient*>(&out)) return m->DialsTcp();
+            if (const auto h = dynamic_cast<http*>(&out)) return h->DialsTcp();
             if (out.HasQUIC()) return false;
             if (const auto t = dynamic_cast<trusttunnel*>(&out)) return !t->quic;
             if (const auto n = dynamic_cast<naive*>(&out)) return !n->quic;
@@ -161,8 +165,8 @@ namespace Configs {
     SecurityInfo outbound::EffectiveSecurity()
     {
         auto info = GetSecurity();
-        // Only TLS::Build injects skip_cert: naive builds its own TLS object, and custom JSON passes through untouched.
-        if (info.caVerified && HasTLS() && !LimitedTLS() && Configs::dataManager->settingsRepo->skip_cert) {
+        // TLS::Build and xrayTLS::Build inject skip_cert: naive builds its own TLS object, and custom JSON passes through untouched.
+        if (info.caVerified && (IsXray() || (HasTLS() && !LimitedTLS())) && Configs::dataManager->settingsRepo->skip_cert) {
             info.label = QObject::tr("Compromised");
             info.level = SecurityLevel::Weak;
             info.compromised = true;
@@ -218,6 +222,10 @@ namespace Configs {
         if (url.hasFragment()) name = url.fragment(QUrl::FullyDecoded);
         // FullyEncoded keeps an IDN host in its xn-- form, which is what DNS carries
         server = url.host(QUrl::FullyEncoded);
+        // The core reads an IPv6 zone after a plain '%'; "%25" belongs to the URI form only.
+        if (const auto zone = server.indexOf(QStringLiteral("%25")); zone > 0 && server.contains(u':')) {
+            server = server.left(zone) + u'%' + PercentDecodeLenient(server.mid(zone + 3));
+        }
         dialFields->ParseFromLink(link);
         return true;
     }

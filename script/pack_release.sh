@@ -12,11 +12,13 @@ JOBS="${PACK_JOBS:-$(nproc)}"
 rm -rf "$WORK"
 mkdir -p "$WORK/logs" "$DEPLOY"
 
-# Common tarballs are skipped: every build tarball already carries its core.
+# Common tarballs are skipped: every build tarball already carries its core. download-artifact extracts a pattern that
+# matches one artifact straight into download-artifact/, and several into a folder each.
 untar() {
     local glob="$1"
     shift
-    find download-artifact -path "*/Throne-*-$glob/artifacts.tgz" -not -path '*-Common-*' -print0 |
+    find download-artifact \( -path "*/Throne-*-$glob/artifacts.tgz" -o -path download-artifact/artifacts.tgz \) \
+        -not -path '*-Common-*' -print0 |
         xargs -0 -r -I{} -P "$JOBS" tar xzf {} "$@"
 }
 
@@ -98,16 +100,12 @@ windows)
     ;;
 linux-amd64 | linux-arm64)
     arch="${TARGET#linux-}"
-    untar "linux-$arch*" --exclude=Throne.debug
-    # The zip and both package variants carry thronectl next to Throne; the packages link it into /usr/bin.
-    for dir in "linux-$arch" "linux-$arch-system-qt"; do
-        install -m 0755 "${THRONECTL:?set THRONECTL to a linux/$arch thronectl}" "$DEPLOY/$dir/thronectl"
-    done
+    untar "linux-$arch" --exclude=Throne.debug
+    # The zip and the packages carry thronectl next to Throne; the packages link it into /usr/bin.
+    install -m 0755 "${THRONECTL:?set THRONECTL to a linux/$arch thronectl}" "$DEPLOY/linux-$arch/thronectl"
     TASKS=(
         "deb-$arch pack_deb $arch"
         "rpm-$arch pack_rpm $arch"
-        "deb-$arch-system-qt pack_deb $arch systemqt"
-        "rpm-$arch-system-qt pack_rpm $arch systemqt"
         "zip-linux-$arch zip_dir linux-$arch linux-$arch"
     )
     ;;

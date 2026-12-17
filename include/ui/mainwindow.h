@@ -43,7 +43,7 @@
 #include "include/engine/EngineTypes.h"
 #include "include/engine/tests/TestObserver.h"
 #include "include/ui/setting/Icon.hpp"
-#include "include/ui/utils/DataViewHtmlGenerator.h"
+#include "include/ui/utils/DataViewGenerator.h"
 #include "include/ui/utils/GuiUtils.hpp"
 #include "include/ui/utils/ProfilesFilterProxyModel.h"
 #include "include/ui/utils/ProfilesTableModel.h"
@@ -113,7 +113,7 @@ public:
 
     void refresh_groups();
 
-    void updateTabToolTip(int gid);
+    QString groupTabToolTip(int gid) const;
 
     void refresh_status(const QString &traffic_update = "");
 
@@ -298,6 +298,8 @@ private:
     QTimer *connectionFilterDebounce = nullptr;
     QToolButton *connectionExpandButton = nullptr;
     QToolButton *connectionCloseAllButton = nullptr;
+    QToolButton *groupListButton = nullptr;
+    QToolButton *profileFilterButton = nullptr;
     QIcon connectionCloseIcon;
     QIcon connectionExpandIcon;
     QIcon connectionCollapseIcon;
@@ -311,7 +313,23 @@ private:
     using LiveRates = Engine::LiveRates;
     class RuntimeStatsWidget *runtimeStatsWidget = nullptr;
     std::atomic<qint64> lastUpdatedMs = QDateTime::currentMSecsSinceEpoch();
-    DataViewHtmlGenerator dataViewHtmlGenerator_;
+    std::atomic<bool> m_dataViewFlushQueued = false;
+    DataViewGenerator dataViewGenerator_;
+    QTimer *m_testSummaryTimer = nullptr;
+    // The panel the running test seeded last; its summary is read back from the profiles when the run ends.
+    struct TestPanelSeed {
+        Engine::TestKind kind = Engine::TestKind::Latency;
+        QList<int> profileIds;
+        int total = 0;
+        qint64 sinceSecs = 0;
+    };
+    QMutex m_testPanelMu;
+    TestPanelSeed m_testPanel;
+    class BusySpinner *m_statusSpinner = nullptr;
+
+    std::optional<DataViewGenerator::TestSummary> testSummary();
+
+    void stopStatusSpinner();
 
     QList<QShortcut*> hiddenMenuShortcuts;
     GlobalHotkeys *globalHotkeys = nullptr;
@@ -322,6 +340,11 @@ private:
     QString testFilterString;
 
     QTimer *m_filterRefreshDebounce = nullptr;
+
+    // The group whose dragged column widths are not in the database yet.
+    std::shared_ptr<Configs::Group> m_columnWidthGroup;
+    QTimer *m_columnWidthSave = nullptr;
+    void saveColumnWidths();
 
     bool m_profilesTableHadFocus = false;
     int m_profilesScrollValue = 0;
@@ -341,6 +364,7 @@ private:
     struct LogLine {
         QString text;
         Qv2ray::ui::LogLevel level{};
+        int gutter = 0;
         bool visible = true;
     };
     std::deque<LogLine> m_logLines;
@@ -421,6 +445,11 @@ private:
 
     void focusProfilesTable(bool selectFirst);
 
+    void show_running_profile();
+
+    // Switches to the profile's group, selects it, scrolls to it if needed and pulses its row.
+    void show_profile(int profileId);
+
     void clearUnavailableProfiles(bool confirm = true, QList<int> profileIDs = {});
 
     // Returns how many profiles it cleared.
@@ -433,6 +462,10 @@ private:
 
     // Runs after the user confirmed; title heads the warning when Engine::GroupService refuses.
     void delete_group(int gid, const QString &title);
+
+    void show_group_list();
+
+    void refresh_group_list_button();
 
     void dialog_message_impl(MwMessage cmd, const QStringList &args);
 
@@ -454,6 +487,8 @@ private:
     void import_text(const QString &text);
 
     void refresh_proxy_list_column_size();
+
+    [[nodiscard]] bool profileRowsNeedRefit(const QList<int> &ids) const;
 
     void editProfileColumnOrder();
 
@@ -504,6 +539,9 @@ private:
     void scheduleProxyListRefresh();
 
     bool m_adjustingColumns = false;
+    bool m_columnRefitQueued = false;
+    // Held back while hidden or minimized; showEvent and the restore's WindowStateChange run it.
+    bool m_columnRefitPending = false;
 
     void HotkeyEvent(const QString &id);
 
@@ -655,9 +693,9 @@ private:
     // TestObserver, in mainwindow_view.cpp; synchronous, so a panel seed never lands after the next session's clear.
     void testPanelSeeded(Engine::TestKind kind, int totalProfiles, const QList<int> &profileIds) override;
 
-    void testProgressed() override;
+    void testProgressed(const Engine::TestOutcome &outcome) override;
 
-    void testPanelsCleared() override;
+    void testPanelsCleared(bool interactive) override;
 
     void testViewChanged(bool force) override;
 

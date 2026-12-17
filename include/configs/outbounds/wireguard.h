@@ -5,12 +5,14 @@ namespace Configs
 {
     // Shared by the WireGuard editors (widget text) and wireguard::Validate (bean fields).
     namespace Checks {
-        // Three bytes separated by ',' or '-', as the editor and links write them.
+        // Three bytes separated by ',', '-', ';' or spaces, optionally in brackets, as the editor, links and WARP generators write them.
         QString WireguardReserved(const QString &text, QList<int> *bytes = nullptr);
         // Seconds, or an AmneziaWG range such as 22-30.
         QString WireguardKeepalive(const QString &text);
         // wireguard-go UintRange: n or lo-hi, both uint32.
         QString AmneziaRange(const QString &text);
+        // S1-S4 caps of wireguard-go (device/uapi.go): each padded handshake message stays within 1700 bytes.
+        inline constexpr qint64 kAmneziaPaddingMax[] = {1544, 1600, 1628, 1660};
         // H1-H4 in order; unset ones are 1, 2, 3 and 4 in wireguard-go.
         QString AmneziaHeaders(const QStringList &headers);
         QString AmneziaHeaderProtection(const QString &key, const QList<qint64> &paddings);
@@ -111,7 +113,6 @@ namespace Configs
         private:
         QJsonObject AmneziaToJson();
         void AmneziaFromJson(const QJsonObject& object);
-        static QString AmneziaRangeFromJson(const QJsonValue& value);
     };
 }
 

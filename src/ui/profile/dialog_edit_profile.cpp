@@ -13,7 +13,9 @@
 #include "include/ui/profile/edit_extra_core.h"
 #include "include/ui/profile/edit_http.h"
 #include "include/ui/profile/edit_hysteria.h"
+#include "include/ui/profile/edit_ikev2.h"
 #include "include/ui/profile/edit_masque.h"
+#include "include/ui/profile/edit_masque_client.h"
 #include "include/ui/profile/edit_masterdns.h"
 #include "include/ui/profile/edit_mieru.h"
 #include "include/ui/profile/edit_naive.h"
@@ -76,8 +78,10 @@ EditorFactory editorFactory(const QString &type) {
         {"shadowtls", makeEditor<EditShadowTLS>},
         {"wireguard", makeEditor<EditWireguard>},
         {"masque", makeEditor<EditMasque>},
+        {"masque-client", makeEditor<EditMasqueClient>},
         {"openvpn", makeEditor<EditOpenVPN>},
         {"openconnect", makeEditor<EditOpenConnect>},
+        {"ikev2", makeEditor<EditIKEv2>},
         {"tailscale", makeEditor<EditTailScale>},
         {"ssh", makeEditor<EditSSH>},
         {"dnstt", makeEditor<EditDnstt>},
@@ -115,7 +119,7 @@ bool serverFieldsEditable(const QString &type, ProfileEditor *editor) {
 // What an endpoint source makes the profile dial instead of its own address.
 Configs::EndpointResolution endpointOverride(const std::shared_ptr<Configs::Profile> &ent, bool editable) {
     if (!editable || !Configs::EndpointOverrideBlocker(ent).isEmpty()) return {};
-    return Configs::ResolveEndpointSource(Configs::EffectiveEndpointSource(*ent));
+    return Configs::ResolveEndpointSource(ent->endpoint);
 }
 
 QWidget *effectiveFocusWidget(QWidget *widget) {

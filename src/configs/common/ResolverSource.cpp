@@ -3,7 +3,9 @@
 #include <QCoreApplication>
 #include <QHash>
 #include <QHostAddress>
+#include <QJsonDocument>
 #include <QSet>
+#include <QUrl>
 
 #include <algorithm>
 #include <limits>
@@ -33,8 +35,12 @@ namespace Configs {
         constexpr qint64 kResolverSourceDnsttRangeHosts = 256;
         constexpr qint64 kResolverSourceMasterDnsRangeHosts = 65536;
         constexpr int kResolverSourceMaxExpanded = 4096;
+        // VayDNS runs up to 100 exchange workers per UDP resolver.
+        constexpr int kResolverSourceMaxVayDns = 256;
         // Xray's xdns client opens a socket and a reader goroutine per resolver when it starts.
         constexpr int kResolverSourceMaxXdns = 256;
+        // The core's cap on domain and resolver pairs, each a connection of its balancer.
+        constexpr int kResolverSourceMaxMasterDnsPairs = 65536;
         constexpr int kResolverSourceMaxListEntries = 65536;
         constexpr int kResolverSourceMaxImportLines = 4096;
 
@@ -49,12 +55,21 @@ namespace Configs {
             QString path;
             int bits = 0;
             bool v6 = false;
+            QString serverName;
+            bool insecure = false;
+            QString fingerprint;
+            QStringList alpn;
             QString error;
         };
+
+        bool resolverSourceDnstt(ResolverFlavor flavor) {
+            return flavor == ResolverFlavor::Dnstt || flavor == ResolverFlavor::VayDns;
+        }
 
         QString resolverSourceShapeMessage(ResolverFlavor flavor) {
             switch (flavor) {
                 case ResolverFlavor::Dnstt:
+                case ResolverFlavor::VayDns:
                     return QCoreApplication::translate("Validation", "Use system, an IP address with an optional port, a range such as 192.0.2.0/24, or a udp://, tcp://, tls:// or https:// address.");
                 case ResolverFlavor::MasterDns:
                     return QCoreApplication::translate("Validation", "Use system, an IP address or a range such as 192.0.2.0/24, each with an optional :port.");
@@ -85,6 +100,46 @@ namespace Configs {
             return true;
         }
 
+        bool resolverSourceFingerprint(const QString &fingerprint) {
+            // "custom" needs the padding settings of a whole TLS profile.
+            return fingerprint != QLatin1String("custom") && Checks::SingBoxFingerprint(fingerprint).isEmpty();
+        }
+
+        // The options of a tls:// or https:// dnstt line, named as in share links.
+        QString resolverSourceTlsOptions(const QString &query, ResolverSourceLine &line) {
+            static const QStringList keys = {QStringLiteral("sni"), QStringLiteral("insecure"), QStringLiteral("fp"), QStringLiteral("alpn")};
+            QSet<QString> seen;
+            for (const auto &pair : query.split(u'&', Qt::SkipEmptyParts)) {
+                const auto eq = pair.indexOf(u'=');
+                const auto key = PercentDecodeLenient(eq < 0 ? pair : pair.left(eq)).trimmed().toLower();
+                const auto raw = eq < 0 ? QString() : pair.mid(eq + 1);
+                const auto value = PercentDecodeLenient(raw).trimmed();
+                if (!keys.contains(key)) return QCoreApplication::translate("Validation", "Unknown option \"%1\": use sni, insecure, fp or alpn.").arg(key);
+                if (seen.contains(key)) return QCoreApplication::translate("Validation", "The option \"%1\" appears more than once.").arg(key);
+                seen.insert(key);
+                if (key == QLatin1String("sni")) {
+                    if (const auto message = Validation::Host(value, Validation::Empty::Allowed); !message.isEmpty()) return message;
+                    line.serverName = toAceHost(value);
+                    if (line.serverName.startsWith(u'[')) line.serverName = line.serverName.mid(1, line.serverName.size() - 2);
+                } else if (key == QLatin1String("insecure")) {
+                    const auto flag = value.toLower();
+                    if (flag == QLatin1String("1") || flag == QLatin1String("true")) line.insecure = true;
+                    else if (!flag.isEmpty() && flag != QLatin1String("0") && flag != QLatin1String("false")) return QCoreApplication::translate("Validation", "Use true or false.");
+                } else if (key == QLatin1String("fp")) {
+                    if (!resolverSourceFingerprint(value.toLower())) {
+                        return QCoreApplication::translate("Validation", "Unknown fingerprint \"%1\". Use chrome, firefox, safari, ios, android, edge, 360, qq, random, randomized or unsafe.").arg(value);
+                    }
+                    line.fingerprint = value.toLower();
+                } else {
+                    // Split before decoding, so an escaped comma stays inside its protocol.
+                    for (const auto &item : raw.split(u',')) {
+                        if (const auto protocol = PercentDecodeLenient(item).trimmed(); !protocol.isEmpty()) line.alpn << protocol;
+                    }
+                }
+            }
+            return {};
+        }
+
         ResolverSourceLine resolverSourceParseUrl(const QString &text, ResolverFlavor flavor) {
             ResolverSourceLine line;
             const auto invalid = [&line, flavor] {
@@ -96,13 +151,20 @@ namespace Configs {
             static const QStringList schemes = {QStringLiteral("udp"), QStringLiteral("tcp"), QStringLiteral("tls"), QStringLiteral("https")};
             if (!schemes.contains(scheme) || (flavor == ResolverFlavor::Xdns && scheme == QLatin1String("tls"))) return invalid();
             auto authority = text.mid(sep + 3);
+            QString options;
+            const auto mark = resolverSourceDnstt(flavor) ? authority.indexOf(u'?') : -1;
+            if (mark >= 0) {
+                options = authority.mid(mark + 1);
+                authority = authority.left(mark);
+            }
             QString path;
             if (const auto slash = authority.indexOf(u'/'); slash >= 0) {
                 path = authority.mid(slash);
                 authority = authority.left(slash);
             }
             const auto bad = [](QChar c) { return c.isSpace() || c == u'?' || c == u'#' || c == u'@'; };
-            if (authority.isEmpty() || std::any_of(authority.begin(), authority.end(), bad) || std::any_of(path.begin(), path.end(), bad))
+            if (authority.isEmpty() || std::any_of(authority.begin(), authority.end(), bad) || std::any_of(path.begin(), path.end(), bad) ||
+                std::any_of(options.begin(), options.end(), bad))
                 return invalid();
             if (!path.isEmpty() && path != QLatin1String("/") && scheme != QLatin1String("https")) {
                 line.error = QCoreApplication::translate("Validation", "Only https:// addresses take a path.");
@@ -142,6 +204,12 @@ namespace Configs {
             line.host = Validation::Ip(host).isEmpty() ? resolverSourceCanonicalIp(host) : toAceHost(host);
             line.v6 = host.contains(u':');
             line.path = path == QLatin1String("/") ? QString() : path;
+            if (mark >= 0) {
+                if (scheme != QLatin1String("tls") && scheme != QLatin1String("https"))
+                    line.error = QCoreApplication::translate("Validation", "Only tls:// and https:// addresses take options.");
+                else
+                    line.error = resolverSourceTlsOptions(options, line);
+            }
             return line;
         }
 
@@ -155,7 +223,7 @@ namespace Configs {
                 return line;
             }
             if (text.contains(QLatin1String("://"))) {
-                if (flavor == ResolverFlavor::Dnstt) return resolverSourceParseUrl(text, flavor);
+                if (resolverSourceDnstt(flavor)) return resolverSourceParseUrl(text, flavor);
                 line.error = resolverSourceShapeMessage(flavor);
                 return line;
             }
@@ -225,6 +293,53 @@ namespace Configs {
             return line.bits < 127 ? total - 1 : total;
         }
 
+        // A MasterDNS line's addresses as the core walks them. IPv4 sits in the IPv4-mapped space, as the core unmaps it.
+        struct ResolverSourceSpan {
+            quint64 high = 0;
+            quint64 first = 0;
+            quint64 last = 0;
+        };
+
+        bool resolverSourceSpan(const ResolverSourceLine &line, ResolverSourceSpan &span) {
+            const QHostAddress address(line.host);
+            if (address.isNull()) return false;
+            const int hostBits = line.kind == ResolverSourceLine::Kind::Range ? (line.v6 ? 128 : 32) - line.bits : 0;
+            if (hostBits < 0 || hostBits > 16) return false;
+            bool v4 = address.protocol() == QAbstractSocket::IPv4Protocol;
+            if (v4) {
+                span.first = quint64(0xFFFF) << 32 | address.toIPv4Address();
+            } else {
+                const auto bytes = address.toIPv6Address();
+                for (int i = 0; i < 8; ++i) span.high = span.high << 8 | bytes[i];
+                for (int i = 8; i < 16; ++i) span.first = span.first << 8 | bytes[i];
+                v4 = span.high == 0 && span.first >> 32 == 0xFFFF;
+            }
+            const quint64 hostMask = (quint64(1) << hostBits) - 1;
+            span.first &= ~hostMask;
+            span.last = span.first | hostMask;
+            if (hostBits > 1) {
+                ++span.first;
+                if (v4) --span.last;
+            }
+            return true;
+        }
+
+        // The core keeps the first resolvers by IP, whatever their port, so overlaps count once.
+        qint64 resolverSourceDistinct(QList<ResolverSourceSpan> spans) {
+            std::sort(spans.begin(), spans.end(), [](const ResolverSourceSpan &a, const ResolverSourceSpan &b) {
+                return a.high != b.high ? a.high < b.high : a.first < b.first;
+            });
+            qint64 count = 0;
+            for (qsizetype i = 0; i < spans.size();) {
+                const auto high = spans[i].high;
+                const auto first = spans[i].first;
+                auto last = spans[i].last;
+                for (++i; i < spans.size() && spans[i].high == high && spans[i].first <= last; ++i) last = std::max(last, spans[i].last);
+                count += qint64(last - first) + 1;
+            }
+            return count;
+        }
+
         QString resolverSourceRangeLimit(const ResolverSourceLine &line, qint64 limit) {
             if (line.kind != ResolverSourceLine::Kind::Range || resolverSourceRangeHosts(line) <= limit) return {};
             const bool small = limit <= kResolverSourceDnsttRangeHosts;
@@ -279,9 +394,13 @@ namespace Configs {
             if (line.scheme == QLatin1String("https") && !line.path.isEmpty()) object["path"] = line.path;
             if (line.scheme == QLatin1String("tls") || line.scheme == QLatin1String("https")) {
                 QJsonObject tls{{"enabled", true}};
-                if (!Validation::Ip(line.host).isEmpty()) tls["server_name"] = line.host;
-                // uTLS::Build's rule: the global fingerprint, never "unsafe".
-                const auto fingerprint = dataManager != nullptr ? dataManager->settingsRepo->utlsFingerprint.trimmed() : QString();
+                if (!line.serverName.isEmpty()) tls["server_name"] = line.serverName;
+                else if (!Validation::Ip(line.host).isEmpty()) tls["server_name"] = line.host;
+                if (line.insecure) tls["insecure"] = true;
+                if (!line.alpn.isEmpty()) tls["alpn"] = QListStr2QJsonArray(line.alpn);
+                // uTLS::Build's rule: the line's fingerprint, else the global one, never "unsafe".
+                auto fingerprint = line.fingerprint;
+                if (fingerprint.isEmpty() && dataManager != nullptr) fingerprint = dataManager->settingsRepo->utlsFingerprint.trimmed();
                 if (!fingerprint.isEmpty() && fingerprint != tlsUnsafeFingerprint) {
                     tls["utls"] = QJsonObject{{"enabled", true}, {"fingerprint", fingerprint}};
                 }
@@ -291,8 +410,58 @@ namespace Configs {
         }
 
         QString resolverSourceKey(const QJsonObject &object) {
-            return QStringLiteral("%1|%2|%3|%4").arg(object.value("type").toString(), object.value("server").toString(),
-                                                    QString::number(object.value("server_port").toInt()), object.value("path").toString());
+            auto key = QStringLiteral("%1|%2|%3|%4").arg(object.value("type").toString(), object.value("server").toString(),
+                                                        QString::number(object.value("server_port").toInt()), object.value("path").toString());
+            if (const auto tls = object.value("tls"); tls.isObject()) key += QLatin1Char('|') + QString::fromUtf8(QJsonDocument(tls.toObject()).toJson(QJsonDocument::Compact));
+            return key;
+        }
+
+        bool resolverSourceJsonSet(const QJsonValue &value) {
+            switch (value.type()) {
+                case QJsonValue::Bool:
+                    return value.toBool();
+                case QJsonValue::Double:
+                    return value.toDouble() != 0;
+                case QJsonValue::String:
+                    return !value.toString().trimmed().isEmpty();
+                case QJsonValue::Array:
+                    return !value.toArray().isEmpty();
+                case QJsonValue::Object: {
+                    const auto object = value.toObject();
+                    return object.contains("enabled") ? object.value("enabled").toBool() : !object.isEmpty();
+                }
+                default:
+                    return false;
+            }
+        }
+
+        // A sing-box resolver's TLS settings as line options; set ones a line cannot carry go to dropped.
+        QString resolverSourceTlsLine(const QJsonObject &tls, const QString &server, QStringList &dropped) {
+            QStringList options;
+            if (const auto name = toAceHost(tls.value("server_name").toString().trimmed()); !name.isEmpty() && name.compare(server, Qt::CaseInsensitive) != 0) {
+                if (Validation::Host(name).isEmpty()) options << QStringLiteral("sni=") + QString::fromLatin1(QUrl::toPercentEncoding(name));
+                else dropped << QStringLiteral("server_name");
+            }
+            if (tls.value("insecure").toBool()) options << QStringLiteral("insecure=1");
+            if (const auto utls = tls.value("utls").toObject(); utls.value("enabled").toBool()) {
+                // sing-box's own default when uTLS is on without a fingerprint.
+                auto fingerprint = utls.value("fingerprint").toString().trimmed().toLower();
+                if (fingerprint.isEmpty()) fingerprint = QStringLiteral("chrome");
+                if (resolverSourceFingerprint(fingerprint)) options << QStringLiteral("fp=") + fingerprint;
+                else dropped << QStringLiteral("utls");
+            }
+            QStringList protocols;
+            const auto alpn = tls.value("alpn");
+            for (const auto &item : alpn.isArray() ? alpn.toArray() : QJsonArray{alpn}) {
+                if (const auto protocol = item.toString().trimmed(); !protocol.isEmpty()) protocols << QString::fromLatin1(QUrl::toPercentEncoding(protocol, "/"));
+            }
+            if (!protocols.isEmpty()) options << QStringLiteral("alpn=") + protocols.join(u',');
+            static const QStringList kept = {QStringLiteral("enabled"), QStringLiteral("server_name"), QStringLiteral("insecure"), QStringLiteral("utls"),
+                                             QStringLiteral("alpn")};
+            for (auto it = tls.constBegin(); it != tls.constEnd(); ++it) {
+                if (!kept.contains(it.key()) && resolverSourceJsonSet(it.value())) dropped << it.key();
+            }
+            return options.join(u'&');
         }
 
         ResolverSourceList resolverSourceReadList(int id) {
@@ -331,20 +500,45 @@ namespace Configs {
         });
     }
 
-    ResolverBuild BuildResolvers(const ResolverSource &source, ResolverFlavor flavor, const QString &owner) {
+    int ResolverLimit(ResolverFlavor flavor, int domains) {
+        switch (flavor) {
+            case ResolverFlavor::Dnstt:
+                return kResolverSourceMaxExpanded;
+            case ResolverFlavor::VayDns:
+                return kResolverSourceMaxVayDns;
+            case ResolverFlavor::MasterDns:
+                return std::max(kResolverSourceMaxMasterDnsPairs / std::max(domains, 1), 1);
+            case ResolverFlavor::Xdns:
+                break;
+        }
+        return kResolverSourceMaxXdns;
+    }
+
+    ResolverBuild BuildResolvers(const ResolverSource &source, ResolverFlavor flavor, const QString &owner, int domains) {
         ResolverBuild out;
         QSet<QString> seen;
-        const int cap = flavor == ResolverFlavor::MasterDns ? 0 : flavor == ResolverFlavor::Xdns ? kResolverSourceMaxXdns : kResolverSourceMaxExpanded;
-        const auto add = [&out, &seen, cap](const QJsonValue &value, const QString &key) {
+        const bool masterDns = flavor == ResolverFlavor::MasterDns;
+        // MasterDNS gets its ranges whole and the core keeps the first resolvers, so its build only counts them.
+        const int cap = masterDns ? 0 : ResolverLimit(flavor);
+        const bool dnstt = resolverSourceDnstt(flavor);
+        QList<ResolverSourceSpan> masterDnsSpans;
+        const auto full = [&out, cap] { return cap > 0 && out.resolvers.size() >= cap; };
+        const auto add = [&out, &seen, &full](const QJsonValue &value, const QString &key) {
             if (seen.contains(key)) return true;
-            if (cap > 0 && out.resolvers.size() >= cap) return false;
+            if (full()) {
+                ++out.skipped;
+                return false;
+            }
             seen.insert(key);
             out.resolvers.append(value);
             return true;
         };
-        const auto masterDnsText = [](const ResolverSourceLine &line) {
+        const auto addMasterDns = [&](const ResolverSourceLine &line) {
             const auto target = line.kind == ResolverSourceLine::Kind::Range ? line.host + QLatin1Char('/') + QString::number(line.bits) : line.host;
-            return resolverSourceHostPort(target, line.v6, line.port);
+            const auto text = resolverSourceHostPort(target, line.v6, line.port);
+            if (seen.contains(text)) return;
+            add(text, text);
+            if (ResolverSourceSpan span; resolverSourceSpan(line, span)) masterDnsSpans << span;
         };
 
         for (const auto &raw : source.lines) {
@@ -360,7 +554,6 @@ namespace Configs {
                 }
                 continue;
             }
-            const bool dnstt = flavor == ResolverFlavor::Dnstt;
             const auto line = resolverSourceParse(raw, flavor);
             auto error = line.error;
             if (error.isEmpty()) error = resolverSourceRangeLimit(line, dnstt ? kResolverSourceDnsttRangeHosts : kResolverSourceMasterDnsRangeHosts);
@@ -383,11 +576,12 @@ namespace Configs {
                 case ResolverSourceLine::Kind::Host:
                 case ResolverSourceLine::Kind::Range:
                     if (!dnstt) {
-                        const auto text = masterDnsText(line);
-                        add(text, text);
+                        addMasterDns(line);
                     } else if (line.kind == ResolverSourceLine::Kind::Host) {
                         const auto object = resolverSourceUdp(line.host, line.port);
                         add(object, resolverSourceKey(object));
+                    } else if (full()) {
+                        out.skipped += resolverSourceRangeHosts(line);
                     } else {
                         for (const auto &address : resolverSourceRangeAddresses(line)) {
                             const auto object = resolverSourceUdp(address, line.port);
@@ -408,23 +602,28 @@ namespace Configs {
                     continue;
                 }
                 line.port = entry.port > 0 && entry.port <= 65535 ? entry.port : 0;
-                if (flavor == ResolverFlavor::MasterDns) {
+                if (masterDns) {
                     if (!resolverSourceRangeLimit(line, kResolverSourceMasterDnsRangeHosts).isEmpty()) {
                         ++skipped;
                         continue;
                     }
-                    const auto text = masterDnsText(line);
-                    add(text, text);
+                    addMasterDns(line);
                     continue;
                 }
                 if (!resolverSourceRangeLimit(line, kResolverSourceDnsttRangeHosts).isEmpty()) {
                     ++skipped;
                     continue;
                 }
+                if (line.kind == ResolverSourceLine::Kind::Range && full()) {
+                    const auto hosts = resolverSourceRangeHosts(line);
+                    out.skipped += hosts;
+                    skipped += hosts;
+                    continue;
+                }
                 const auto addresses = line.kind == ResolverSourceLine::Kind::Range ? resolverSourceRangeAddresses(line) : QStringList{line.host};
                 for (const auto &address : addresses) {
                     bool kept;
-                    if (flavor == ResolverFlavor::Dnstt) {
+                    if (dnstt) {
                         const auto object = resolverSourceUdp(address, line.port);
                         kept = add(object, resolverSourceKey(object));
                     } else {
@@ -447,8 +646,9 @@ namespace Configs {
             }
         }
 
+        if (masterDns) out.skipped = std::max<qint64>(resolverSourceDistinct(std::move(masterDnsSpans)) - ResolverLimit(flavor, domains), 0);
         if (out.resolvers.isEmpty() && flavor != ResolverFlavor::Xdns) {
-            if (flavor == ResolverFlavor::Dnstt) out.resolvers.append(QJsonObject{{"type", "system"}});
+            if (dnstt) out.resolvers.append(QJsonObject{{"type", "system"}});
             else out.resolvers.append(QStringLiteral("system"));
         }
         return out;
@@ -474,9 +674,12 @@ namespace Configs {
             if (const auto path = object.value("path").toString().trimmed(); type == QLatin1String("https") && !path.isEmpty())
                 line += path.startsWith(u'/') ? path : QLatin1Char('/') + path;
         }
-        const auto serverName = object.value("tls").toObject().value("server_name").toString().trimmed();
-        if (why != nullptr && !serverName.isEmpty() && toAceHost(serverName) != server)
-            *why = QCoreApplication::translate("Validation", "A TLS server name other than the resolver's own host is not kept.");
+        if (type == QLatin1String("tls") || type == QLatin1String("https")) {
+            QStringList dropped;
+            if (const auto options = resolverSourceTlsLine(object.value("tls").toObject(), server, dropped); !options.isEmpty()) line += QLatin1Char('?') + options;
+            if (why != nullptr && !dropped.isEmpty())
+                *why = QCoreApplication::translate("Validation", "These TLS settings of the resolver are not kept: %1.").arg(dropped.join(QStringLiteral(", ")));
+        }
         return line;
     }
 
@@ -492,7 +695,7 @@ namespace Configs {
                 break;
             }
             QString message;
-            if (flavor == ResolverFlavor::Dnstt) message = Checks::DnsttResolverLine(line);
+            if (resolverSourceDnstt(flavor)) message = Checks::DnsttResolverLine(line);
             else if (flavor == ResolverFlavor::MasterDns) message = Checks::MasterDnsResolverLine(line);
             else message = Checks::XdnsResolverLine(line);
             if (AcceptOptional(field, message, line)) kept << line;

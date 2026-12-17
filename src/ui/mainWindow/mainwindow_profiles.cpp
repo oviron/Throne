@@ -21,6 +21,7 @@
 #include <QThread>
 #include <QThreadPool>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -44,6 +45,7 @@
 #include "include/ui/mainWindow/MainWindowInternal.h"
 #include "include/ui/profile/dialog_edit_profile.h"
 #include "include/ui/utils/ProfilesTableModel.h"
+#include "include/ui/utils/ProfilesTableMotion.h"
 #include "include/ui/widget/json/JsonCodeEdit.h"
 
 namespace {
@@ -697,13 +699,47 @@ void MainWindow::focusProfilesTable(bool selectFirst) {
     view->scrollToTop();
 }
 
+void MainWindow::show_running_profile() {
+    const auto running = runningSnapshot();
+    if (running == nullptr) return;
+    show_profile(running->id);
+}
+
+void MainWindow::show_profile(int profileId) {
+    const auto stored = Configs::dataManager->profilesRepo->GetProfile(profileId);
+    if (stored == nullptr) return;
+    const int gid = stored->gid;
+    if (!Configs::dataManager->groupsRepo->GetGroupsTabOrder().contains(gid)) return;
+    if (gid != Configs::dataManager->settingsRepo->current_group) ui->tabWidget->setCurrentIndex(groupId2TabIndex(gid));
+    // show_group() queues its scroll restore; this has to land after it.
+    QTimer::singleShot(0, this, [this, id = profileId] {
+        if (!profilesTableModel || !profilesFilterModel) return;
+        const int source = profilesTableModel->indexOfProfile(id);
+        if (source < 0) return;
+        if (profilesFilterModel->toProxyRow(source) < 0 && profileFilterButton != nullptr && profileFilterButton->isChecked()) {
+            profileFilterButton->setChecked(false);
+            m_filterRefreshDebounce->stop();
+            applyProfileFilters();
+        }
+        const int row = profilesFilterModel->toProxyRow(source);
+        if (row < 0) return;
+        auto *view = ui->profilesTableView;
+        selectProfileRows({row});
+        const int top = view->rowViewportPosition(row);
+        if (top < 0 || top + view->rowHeight(row) > view->viewport()->height()) {
+            view->scrollTo(profilesFilterModel->index(row, 0), QAbstractItemView::PositionAtCenter);
+        }
+        view->setFocus();
+        view->motion()->locate(id);
+    });
+}
+
 void MainWindow::clearUnavailableProfiles(bool confirm, QList<int> profileIDs) {
     if (!confirm) {
         Engine::ProfileService::RemoveUnavailable(std::move(profileIDs));
         return;
     }
     QList<int> del_ids;
-    int remove_display_count = 0;
     QString remove_display;
 
     auto group = Configs::dataManager->groupsRepo->CurrentGroup();
@@ -711,15 +747,15 @@ void MainWindow::clearUnavailableProfiles(bool confirm, QList<int> profileIDs) {
 
     if (profileIDs.isEmpty()) profileIDs = group->Profiles();
 
-    auto profiles = Configs::dataManager->profilesRepo->GetProfileBatch(profileIDs);
-    for (const auto &profile: profiles) {
-        if (profile->IsUnavailable()) {
-            del_ids += profile->id;
-            if (++remove_display_count == removeListPreviewLimit) {
-                remove_display += "...";
-            }else if (remove_display_count < removeListPreviewLimit) remove_display += profile->outbound->DisplayTypeAndName() + "\n";
-        }
+    const auto latencies = Configs::dataManager->profilesRepo->GetLatencies(profileIDs);
+    if (!latencies) return;
+    for (const int id : std::as_const(profileIDs)) {
+        if (const auto it = latencies->constFind(id); it != latencies->cend() && Configs::Profile::IsUnavailable(*it)) del_ids += id;
     }
+    for (const auto &profile : Configs::dataManager->profilesRepo->GetProfileBatch(del_ids.mid(0, removeListPreviewLimit - 1))) {
+        remove_display += profile->outbound->DisplayTypeAndName() + "\n";
+    }
+    if (del_ids.size() >= removeListPreviewLimit) remove_display += "...";
 
     auto clearFunc = [&] {
         // Never stops the running profile, which Delete would refuse.
