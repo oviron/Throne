@@ -216,8 +216,8 @@ github.com/molecule-man/go-brrr v1.2.0 h1:dOJU45BC3Gc2WXoxAW0rgCAgVuu2gruAOGncfi
 github.com/molecule-man/go-brrr v1.2.0/go.mod h1:7ybW6/7gA3oKY45jOfVNjSJDtrr6ea4tzbsTkjmQDC4=
 github.com/nfnt/resize v0.0.0-20180221191011-83c6a9932646 h1:zYyBkD/k9seD2A7fsi6Oo2LfFZAehjjQMERAvZLEDnQ=
 github.com/nfnt/resize v0.0.0-20180221191011-83c6a9932646/go.mod h1:jpp1/29i3P1S/RLdc7JQKbRpFeM1dOBd8T9ki5s+AY8=
-github.com/oviron/utls v1.8.3-refraction.2 h1:TA6+0fNrn1u9PfS+wxV7N2su7qdDicSWbzyh5POAjaY=
-github.com/oviron/utls v1.8.3-refraction.2/go.mod h1:luemcYHWxjANaxnFuoeK3aVOoCHxwwRucj4HxporZiE=
+github.com/oviron/utls v1.8.3-refraction.3 h1:XmH9N0Dk2QUUEt0PBFc4Wug1bPXFyoVq2HLeDPwATvc=
+github.com/oviron/utls v1.8.3-refraction.3/go.mod h1:luemcYHWxjANaxnFuoeK3aVOoCHxwwRucj4HxporZiE=
 github.com/pelletier/go-toml v1.9.5 h1:4yBQzkHv+7BHq2PQUZF3Mx0IYxG7LsP222s7Agd3ve8=
 github.com/pelletier/go-toml v1.9.5/go.mod h1:u1nR/EPcESfeI/szUZKdtJ0xRNbUoANCkoOuaOx1Y+c=
 github.com/philhofer/fwd v1.2.0 h1:e6DnBTl7vGY+Gz322/ASL4Gyp1FspeMvx1RNDoToZuM=

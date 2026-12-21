@@ -4,7 +4,10 @@ Fork of [throneproj/Throne](https://github.com/throneproj/Throne) whose core
 change is the TLS fingerprint library of its Xray core: `core/go.mod` replaces
 `github.com/refraction-networking/utls` with the `oviron-refraction` branch of
 [oviron/utls](https://github.com/oviron/utls), which adds a Firefox 158 parrot
-(refraction-networking/utls#427, #433).
+(refraction-networking/utls#427) and bug fixes from open uTLS pull requests
+(the TLS 1.3 Certificate message hashed as received, ECH rejection checked
+against the public name, key share private keys dropped after the handshake,
+and more; the list is in the `FORK.md` of that branch).
 
 What that means for the fingerprint of Xray-style profiles:
 
@@ -59,7 +62,7 @@ git checkout NEW -- core/go.mod core/go.sum
 # tidy sees the gRPC imports only with core/gen generated
 (cd core/gen && protoc -I . --go_out=. --go-grpc_out=. libcore.proto)
 (cd core && go mod edit -go=1.27 \
-  -replace github.com/refraction-networking/utls=github.com/oviron/utls@v1.8.3-refraction.2 &&
+  -replace github.com/refraction-networking/utls=github.com/oviron/utls@v1.8.3-refraction.3 &&
   go mod tidy)
 git add core/go.mod core/go.sum && git rebase --continue
 git push --force-with-lease origin oviron

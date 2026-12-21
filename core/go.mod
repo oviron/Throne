@@ -225,4 +225,4 @@ replace github.com/sagernet/cronet-go/lib/darwin_arm64 => github.com/throneproj/
 
 replace github.com/sagernet/sing-openvpn => github.com/throneproj/sing-openvpn v0.1.1-0.20261216050236-625d83a3d5c1
 
-replace github.com/refraction-networking/utls => github.com/oviron/utls v1.8.3-refraction.2
+replace github.com/refraction-networking/utls => github.com/oviron/utls v1.8.3-refraction.3
